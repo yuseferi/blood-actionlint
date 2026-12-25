@@ -1,0 +1,152 @@
+namespace actions
+
+/// The problems in `src` as `line:col kind`.
+priv fn marks(src: str) -> str {
+    let p = try { parse_workflow(src)? } catch { BadYaml { line, .. } => return "yaml $line" }
+    let out: Vec<str> = []
+    for f in check_workflow(p, World {}) { out.push("${f.line}:${f.col} ${f.kind}") }
+    std.text.join(out, ", ")
+}
+
+/// The first message for a job with `lines`, which start on line 4.
+priv fn message(lines: str) -> str {
+    let src = "on: push\njobs:\n  a:\n$lines\n"
+    let p = try { parse_workflow(src)? } catch { BadYaml { why, .. } => return why }
+    let found = check_workflow(p, World {})
+    if found.len() == 0 { "" } else { found[0].message.clone() }
+}
+
+priv fn run(script: str) -> str { message("    runs-on: ubuntu-latest\n    steps:\n      - run: $script") }
+
+/// Writes a value as JSON-like text, for tests.
+priv fn dump(t: Tree, id: u64) -> str {
+    let n = t.nodes[id]
+    let at = "${n.line}:${n.col}"
+    match n.kind {
+        .Scalar => "${std.json.encode(n.value)}@$at",
+        .Seq => {
+            let out: Vec<str> = []
+            for k in n.kids { out.push(dump(t, k)) }
+            "[${std.text.join(out, ",")}]@$at"
+        },
+        .Map => {
+            let out: Vec<str> = []
+            for k in 0..n.kids.len() / 2 { out.push("${dump(t, n.kids[k * 2])}:${dump(t, n.kids[k * 2 + 1])}") }
+            "{${std.text.join(out, ",")}}@$at"
+        },
+    }
+}
+
+priv fn shape(src: str) -> str {
+    try { let r = read(src)?; if r.tree.root is .Some(n) { dump(r.tree, n) } else { "empty" } } catch { BadYaml { why, line, col } => "$line:$col $why" }
+}
+
+test "yaml values keep their places" {
+    assert shape("a: 1\nb:\n- x\n- 'y z'\n") == "{\"a\"@1:1:\"1\"@1:4,\"b\"@2:1:[\"x\"@3:3,\"y z\"@4:3]@3:1}@1:1"
+    assert shape("a: {b: [c, \"d\"]} # e\n") == "{\"a\"@1:1:{\"b\"@1:5:[\"c\"@1:9,\"d\"@1:12]@1:8}@1:4}@1:1"
+}
+
+test "yaml scalars" {
+    assert shape("|\n  a\n\n   b\n") == "\"a\\n\\n b\\n\"@1:1"
+    assert shape(">-\n  a\n  b\n\n  c\n") == "\"a b\\nc\"@1:1"
+    assert shape("\"a\\u00e9\\n\\\n  b\"") == "\"a\u{e9}\\nb\"@1:1"
+    assert shape("a\n b") == "\"a b\"@1:1"
+}
+
+test "yaml aliases and errors" {
+    assert shape("a: &x 1\nb: *x\n") == "{\"a\"@1:1:\"1\"@1:4,\"b\"@2:1:\"1\"@1:4}@1:1"
+    assert shape("a: b: c\n") == "1:5 mapping values are not allowed in this context"
+    assert shape("a: *x\n") == "1:4 unknown anchor 'x' referenced"
+    assert shape("a: [b\n").contains("did not find expected ',' or ']'")
+}
+
+test "a good workflow" {
+    assert marks("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: echo $${{ github.sha }}\n") == ""
+}
+
+test "structure" {
+    assert marks("") == "1:1 syntax-check"
+    assert marks("on: push\n") == "1:1 syntax-check"
+    assert marks("on: push\njobs:\n  a:\n    steps:\n      - run: b\n") == "3:3 syntax-check"
+    assert message("    runs-on: ubuntu-latest\n    stepz: 1\n    steps:\n      - run: b").starts_with("unexpected key \"stepz\" for \"job\" section")
+}
+
+test "expressions" {
+    assert run("echo $${{ github.nope }}").starts_with("property \"nope\" is not defined in object type")
+    assert run("echo $${{ nope }}").starts_with("undefined variable \"nope\"")
+    assert run("echo $${{ \"a\" }}").contains("do you mean string literals?")
+    assert run("echo $${{ format('{0} {1}', 1) }}").contains("contains placeholder {1} but only 1 arguments")
+    assert run("echo $${{ startsWith('a') }}").starts_with("number of arguments is wrong")
+    assert run("echo $${{ github.event }}").starts_with("object, array, and null values")
+    assert run("echo $${{ fromJSON('{\"a\":1}').b }}") == "property \"b\" is not defined in object type {a: number}"
+}
+
+test "text from strangers in scripts" {
+    assert run("echo $${{ github.event.issue.title }}").contains("potentially untrusted")
+    assert run("echo $${{ github.event.commits[0].message }}").contains("potentially untrusted")
+    assert run("echo $${{ contains(github.event.issue.title, 'x') }}") == ""
+}
+
+test "steps, needs and matrix are typed" {
+    let top = "    runs-on: ubuntu-latest\n"
+    assert message("$top    steps:\n      - id: x\n        run: a\n      - run: $${{ steps.x.outputs.y }}") == ""
+    assert message("$top    steps:\n      - run: $${{ steps.x.outputs.y }}").starts_with("property \"x\" is not defined")
+    assert message("$top    strategy:\n      matrix:\n        v: [1, 2]\n    steps:\n      - run: $${{ matrix.w }}") == "property \"w\" is not defined in object type {v: number}"
+    assert message("    needs: b\n$top    steps:\n      - run: a") == "job \"a\" needs job \"b\" which does not exist in this workflow"
+}
+
+test "job cycles" {
+    let src = "on: push\njobs:\n  a:\n    needs: b\n    runs-on: ubuntu-latest\n    steps: [{run: x}]\n  b:\n    needs: a\n    runs-on: ubuntu-latest\n    steps: [{run: x}]\n"
+    assert marks(src) == "3:3 job-needs"
+}
+
+test "actions" {
+    let top = "    runs-on: ubuntu-latest\n    steps:\n      - uses: "
+    assert message("${top}actions/checkout@v2").contains("too old to run")
+    assert message("${top}actions/checkout").contains("ref is missing")
+    assert message("${top}actions/checkout@v4\n        with: {dept: 1}").starts_with("input \"dept\" is not defined in action \"actions/checkout@v4\"")
+    assert message("${top}actions/cache@v4\n        with: {path: a}").starts_with("missing input \"key\"")
+}
+
+test "runners, shells and conditions" {
+    assert message("    runs-on: ubuntu-1\n    steps:\n      - run: a").starts_with("label \"ubuntu-1\" is unknown")
+    assert message("    runs-on: [ubuntu-latest, windows-latest]\n    steps:\n      - run: a").contains("conflicts with label")
+    assert message("    runs-on: ubuntu-latest\n    steps:\n      - run: a\n        shell: cmd").contains("invalid on macOS or Linux")
+    assert message("    runs-on: ubuntu-latest\n    if: \"$${{ false }} \"\n    steps:\n      - run: a").contains("always evaluated to true")
+    assert message("    runs-on: ubuntu-latest\n    if: true\n    steps:\n      - run: a").starts_with("constant expression \"true\"")
+}
+
+test "old workflow commands" {
+    assert run("\"echo ::set-output name=a::b\"").contains(">> $$GITHUB_OUTPUT")
+    assert run("\"echo ::set-output nope\"") == ""
+}
+
+test "cron lines" {
+    assert cron_error("0 5 * * MON-FRI") is .None
+    assert (cron_error("* * * * *") ?? "").contains("once per 60 seconds")
+    assert (cron_error("0 0 * *") ?? "").contains("expected exactly 5 fields, found 4")
+    assert (cron_error("0 24 * * *") ?? "").contains("end of range (24) above maximum (23)")
+}
+
+test "filter patterns" {
+    assert glob_errors("release/**", true).len() == 0
+    assert glob_errors("v[0-9]+.x", true).len() == 0
+    assert glob_errors("a b", true)[0].col == 2
+    assert glob_errors("^foo", true).len() == 1
+    assert glob_errors("./a", false).len() == 1
+    assert glob_errors("a++", false).len() == 1
+}
+
+test "file and label patterns" {
+    assert matches(".github/workflows/**/*.yml", ".github/workflows/a.yml")
+    assert matches("**/*.{yml,yaml}", "a/b/c.yaml")
+    assert !matches("*.yml", "a/b.yml")
+    assert matches("linux-[0-9]?", "linux-1a") && !matches("linux-[^0-9]", "linux-1")
+}
+
+test "configuration" {
+    let c = try { parse_config("self-hosted-runner:\n  labels: [big-*]\nconfig-variables: [A]\npaths:\n  x.yml:\n    ignore: ['a.*b']\n")? } catch { BadConfig { why } => Config { labels: [why] } }
+    assert c.labels == ["big-*"]
+    assert (c.vars ?? []) == ["A"]
+    assert c.paths[0].glob == "x.yml" && c.paths[0].ignore == ["a.*b"]
+}

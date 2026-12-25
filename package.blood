@@ -1,0 +1,10 @@
+Package {
+    name: "actions"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    entry: "actions.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}

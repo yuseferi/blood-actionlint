@@ -1,0 +1,662 @@
+namespace actions
+
+/// A string of the workflow and where it is.
+pub struct Text { pub v: str, pub quoted: bool, pub line: u64, pub col: u64 }
+
+/// A named value: a variable, an input, an output or a secret. `id` is the name in lower case.
+pub struct Pair { pub id: str, pub name: Text, pub value: Text }
+
+/// A problem. `kind` is the name of the check that found it.
+pub struct Finding { pub line: u64, pub col: u64, pub kind: str, pub message: str }
+
+pub struct Vars { pub list: Vec<Pair>, pub expr: Option<Text> }
+
+pub struct Filter { pub name: Text, pub values: Vec<Text> }
+
+pub struct Input {
+    pub id: str,
+    pub name: Text,
+    /// Empty when the type is missing or wrong.
+    pub ty: str = "",
+    pub description: Option<Text> = .None,
+    pub default: Option<Text> = .None,
+    pub required: bool = false,
+    pub required_expr: Option<Text> = .None,
+    pub options: Vec<Text> = [],
+}
+
+pub struct Named { pub id: str, pub name: Text, pub description: Option<Text>, pub value: Option<Text>, pub required: bool }
+
+pub struct Event {
+    pub name: Text,
+    pub types: Vec<Text> = [],
+    pub filters: Vec<Filter> = [],
+    pub workflows: Vec<Text> = [],
+    pub crons: Vec<Text> = [],
+    pub zones: Vec<Text> = [],
+    pub inputs: Vec<Input> = [],
+    pub secrets: Option<Vec<Named>> = .None,
+    pub outputs: Vec<Named> = [],
+    pub versions: Vec<Text> = [],
+}
+
+pub struct Perms { pub all: Option<Text>, pub scopes: Vec<Pair> }
+
+pub struct Defaults { pub shell: Option<Text> = .None, pub dir: Option<Text> = .None }
+
+pub struct Lock { pub group: Option<Text> = .None, pub cancel: Option<Text> = .None }
+
+pub struct Raw { pub kind: Kind, pub v: str, pub keys: Vec<str>, pub kids: Vec<Raw>, pub line: u64, pub col: u64 }
+
+pub struct Row { pub name: Text, pub id: str, pub expr: Option<Text>, pub values: Vec<Raw>, pub listed: bool }
+
+pub struct Assign { pub id: str, pub name: Text, pub value: Raw }
+
+pub struct Combo { pub expr: Option<Text>, pub assigns: Vec<Assign> }
+
+pub struct Combos { pub expr: Option<Text>, pub list: Vec<Combo> }
+
+pub struct Matrix {
+    pub line: u64,
+    pub col: u64,
+    pub scalar: bool = false,
+    pub expr: Option<Text> = .None,
+    pub rows: Vec<Row> = [],
+    pub include: Option<Combos> = .None,
+    pub exclude: Option<Combos> = .None,
+}
+
+pub struct Creds { pub expr: Option<Text> = .None, pub user: Option<Text> = .None, pub password: Option<Text> = .None }
+
+pub struct Container {
+    pub name: str,
+    pub image: Option<Text> = .None,
+    pub creds: Option<Creds> = .None,
+    pub env: Option<Vars> = .None,
+    pub rest: Vec<Text> = [],
+}
+
+pub struct Step {
+    pub id: Option<Text> = .None,
+    pub cond: Option<Text> = .None,
+    pub name: Option<Text> = .None,
+    pub env: Option<Vars> = .None,
+    pub carry_on: Option<Text> = .None,
+    pub timeout: Option<Text> = .None,
+    pub run: Option<Text> = .None,
+    pub shell: Option<Text> = .None,
+    pub dir: Option<Text> = .None,
+    pub uses: Option<Text> = .None,
+    pub inputs: Vec<Pair> = [],
+    pub entrypoint: Option<Text> = .None,
+    pub args: Option<Text> = .None,
+}
+
+pub struct Runner { pub labels: Vec<Text> = [], pub expr: Option<Text> = .None, pub group: Option<Text> = .None }
+
+pub struct Call { pub uses: Text, pub inputs: Vec<Pair>, pub secrets: Vec<Pair>, pub inherit: bool }
+
+pub struct Job {
+    pub key: str,
+    pub id: Text,
+    pub name: Option<Text> = .None,
+    pub needs: Vec<Text> = [],
+    pub runs_on: Option<Runner> = .None,
+    pub perms: Option<Perms> = .None,
+    pub environment: Vec<Text> = [],
+    pub url: Option<Text> = .None,
+    pub lock: Option<Lock> = .None,
+    pub outputs: Vec<Pair> = [],
+    pub env: Option<Vars> = .None,
+    pub defaults: Option<Defaults> = .None,
+    pub cond: Option<Text> = .None,
+    pub steps: Option<Vec<Step>> = .None,
+    pub timeout: Option<Text> = .None,
+    pub matrix: Option<Matrix> = .None,
+    pub fail_fast: Option<Text> = .None,
+    pub parallel: Option<Text> = .None,
+    pub carry_on: Option<Text> = .None,
+    pub container: Option<Container> = .None,
+    pub services: Vec<Container> = [],
+    pub services_expr: Option<Text> = .None,
+    pub call: Option<Call> = .None,
+    pub image_version: Option<Text> = .None,
+    pub image_cond: Option<Text> = .None,
+}
+
+pub struct Workflow {
+    pub name: Option<Text> = .None,
+    pub run_name: Option<Text> = .None,
+    pub events: Option<Vec<Event>> = .None,
+    pub perms: Option<Perms> = .None,
+    pub env: Option<Vars> = .None,
+    pub defaults: Option<Defaults> = .None,
+    pub lock: Option<Lock> = .None,
+    pub jobs: Option<Vec<Job>> = .None,
+}
+
+priv struct Reading { t: Tree, out: Vec<Finding> }
+
+priv struct Entry { id: str, key: Text, val: u64 }
+
+pub fn q(s: str) -> str { std.json.encode(s) }
+
+/// `items` in quotes, in the order given.
+pub fn listed(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push(q(x)) }
+    std.text.join(out, ", ")
+}
+
+pub fn Kind.text(k: Kind) -> str { match k { .Scalar => "scalar", .Map => "mapping", .Seq => "sequence" } }
+
+priv fn wrong(mut p: Reading, n: u64, message: str) { wrong_at(mut p, p.t.nodes[n].line, p.t.nodes[n].col, message) }
+
+priv fn wrong_at(mut p: Reading, line: u64, col: u64, message: str) {
+    p.out.push(Finding { line, col, kind: "syntax-check", message: message.clone() })
+}
+
+priv fn wrong_text(mut p: Reading, t: Text, message: str) { wrong_at(mut p, t.line, t.col, message) }
+
+priv fn unexpected(mut p: Reading, key: Text, section: str, want: Vec<str>) {
+    let sec = if section.contains(" ") { section.clone() } else { "${q(section)} section" }
+    wrong_text(mut p, key, if want.len() == 1 { "expected ${q(want[0])} key for $sec but got ${q(key.v)}" } else { "unexpected key ${q(key.v)} for $sec. expected one of ${quoted(want)}" })
+}
+
+priv fn text_of(p: Reading, n: u64) -> Text { let x = p.t.nodes[n]; Text { v: x.value.clone(), quoted: x.quoted, line: x.line, col: x.col } }
+
+priv fn kind_of(p: Reading, n: u64) -> Kind { p.t.nodes[n].kind }
+
+priv fn is_null(p: Reading, n: u64) -> bool { p.t.nodes[n].kind == .Scalar && p.t.nodes[n].tag == "null" }
+
+priv fn found_node(p: Reading, n: u64) -> str { "${kind_of(p, n).text()} node with \"!!${p.t.nodes[n].tag}\" tag" }
+
+priv fn check_string(mut p: Reading, n: u64, empty_ok: bool) -> bool {
+    if kind_of(p, n) != .Scalar { let f = found_node(p, n); wrong(mut p, n, "expected scalar node for string value but found $f"); return false }
+    if !empty_ok && p.t.nodes[n].value == "" { wrong(mut p, n, "string should not be empty"); return false }
+    true
+}
+
+priv fn string(mut p: Reading, n: u64, empty_ok: bool) -> Text {
+    if check_string(mut p, n, empty_ok) { text_of(p, n) } else { Text { v: "", quoted: false, line: p.t.nodes[n].line, col: p.t.nodes[n].col } }
+}
+
+priv fn check_list(mut p: Reading, section: str, n: u64, empty_ok: bool) -> bool {
+    if kind_of(p, n) != .Seq { let f = found_node(p, n); wrong(mut p, n, "${q(section)} section must be sequence node but got $f"); return false }
+    if !empty_ok && p.t.nodes[n].kids.len() == 0 { wrong(mut p, n, "${q(section)} section should not be empty"); return false }
+    true
+}
+
+priv fn kids(p: Reading, n: u64) -> Vec<u64> { p.t.nodes[n].kids.clone() }
+
+priv fn strings(mut p: Reading, section: str, n: u64, empty_ok: bool) -> Vec<Text> {
+    let out: Vec<Text> = []
+    if check_list(mut p, section, n, empty_ok) { for k in kids(p, n) { out.push(string(mut p, k, false)) } }
+    out
+}
+
+priv fn string_or_list(mut p: Reading, section: str, n: u64) -> Vec<Text> {
+    if kind_of(p, n) == .Scalar { return [string(mut p, n, false)] }
+    strings(mut p, section, n, false)
+}
+
+/// One `${{ }}` in place of something else.
+priv fn expression(mut p: Reading, n: u64, instead: str) -> Option<Text> {
+    if is_expr(p.t.nodes[n].value) { return .Some(text_of(p, n)) }
+    wrong(mut p, n, "expecting a single $${{...}} expression or $instead, but found plain text node")
+    .None
+}
+
+priv fn maybe_expression(p: Reading, n: u64) -> Option<Text> {
+    if kind_of(p, n) == .Scalar && p.t.nodes[n].tag == "str" && is_expr(p.t.nodes[n].value) { .Some(text_of(p, n)) } else { .None }
+}
+
+/// The expression of a yes or no value, if it has one.
+priv fn boolean(mut p: Reading, n: u64) -> Option<Text> {
+    let tag = p.t.nodes[n].tag.clone()
+    if kind_of(p, n) != .Scalar || (tag != "bool" && tag != "str") { let f = found_node(p, n); wrong(mut p, n, "expected bool value but found $f"); return .None }
+    if tag == "str" { expression(mut p, n, "boolean literal \"true\" or \"false\"") } else { .None }
+}
+
+/// Whether `s` is a number as programs write them: no `_`, and no other bases.
+pub fn is_number(s: str) -> bool {
+    let low = std.text.lower(s)
+    let bare = if low.starts_with("-") || low.starts_with("+") { low[1..].clone() } else { low.clone() }
+    if bare == "inf" || bare == "infinity" || bare == "nan" { return true }
+    if bare.contains("_") || bare.starts_with("0x") || bare.starts_with("0o") || bare.starts_with("0b") || bare.contains("n") { return false }
+    let k = number_kind(s)
+    k == "int" || k == "float"
+}
+
+priv fn number(mut p: Reading, n: u64, what: str, whole: bool, name: str) -> Option<Text> {
+    let tag = p.t.nodes[n].tag.clone()
+    let v = p.t.nodes[n].value.clone()
+    if kind_of(p, n) != .Scalar || !(tag == "int" || tag == "str" || (!whole && tag == "float")) {
+        let f = found_node(p, n)
+        wrong(mut p, n, "expected scalar node for ${if whole { "integer" } else { "float" }} value but found $f")
+        return .None
+    }
+    if tag == "str" { return expression(mut p, n, what) }
+    if !is_number(v) {
+        wrong(mut p, n, "invalid ${if whole { "integer" } else { "float" }} value: ${q(v)}: strconv.${if whole { "Atoi" } else { "ParseFloat" }}: parsing ${q(v)}: invalid syntax")
+        return .None
+    }
+    let zero = true
+    for i in 0..v.len() { if v.byte(i) >= 49 && v.byte(i) <= 57 { zero = false } }
+    if zero || v.starts_with("-") { wrong(mut p, n, "value at ${q(name)} must be greater than zero: ${if zero { "0" } else { v }}") }
+    .None
+}
+
+/// The entries of a mapping. `place` names it in messages. Names are compared without case unless `cased`.
+priv fn entries(mut p: Reading, place: str, n: u64, empty_ok: bool, cased: bool) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let nothing = "$place should not be empty. please remove this section if it's unnecessary"
+    if is_null(p, n) { if !empty_ok { wrong(mut p, n, nothing) }; return out }
+    if kind_of(p, n) != .Map { let k = kind_of(p, n).text(); wrong(mut p, n, "$place is $k node but mapping node is expected"); return out }
+    let ks = kids(p, n)
+    for i in 0..ks.len() / 2 {
+        let key = string(mut p, ks[i * 2], false)
+        if key.v == "<<" { wrong_text(mut p, key, "GitHub Actions does not support YAML merge key \"<<\""); continue }
+        let id = if cased { key.v.clone() } else { std.text.lower(key.v) }
+        let before: Option<(u64, u64)> = .None
+        for e in out { if e.id == id { before = .Some((e.key.line, e.key.col)) } }
+        if before is .Some((line, col)) {
+            let note = if cased { "" } else { ". note that this key is case insensitive" }
+            wrong_text(mut p, key, "key ${q(key.v)} is duplicated in $place. previously defined at line:$line,col:$col$note")
+            continue
+        }
+        out.push(Entry { id, key, val: ks[i * 2 + 1] })
+    }
+    if out.len() == 0 && !empty_ok { wrong(mut p, n, nothing) }
+    out
+}
+
+priv fn section(mut p: Reading, name: str, n: u64, empty_ok: bool, cased: bool) -> Vec<Entry> { entries(mut p, "${q(name)} section", n, empty_ok, cased) }
+
+priv fn pairs(mut p: Reading, name: str, n: u64, empty_ok: bool, blank_ok: bool) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for e in section(mut p, name, n, empty_ok, false) { out.push(Pair { id: e.id.clone(), name: e.key.clone(), value: string(mut p, e.val, blank_ok) }) }
+    out
+}
+
+priv fn input(mut p: Reading, call: bool, e: Entry) -> Input {
+    let x = Input { id: e.id.clone(), name: e.key.clone() }
+    let typed = false
+    for f in entries(mut p, if call { "input of workflow_call event" } else { "input settings of workflow_dispatch event" }, e.val, true, true) {
+        match f.id {
+            "description" => x.description = .Some(string(mut p, f.val, true)),
+            "default" => x.default = .Some(string(mut p, f.val, true)),
+            "required" => { x.required = p.t.nodes[f.val].value == "true"; x.required_expr = boolean(mut p, f.val) },
+            "type" => {
+                typed = true
+                if check_string(mut p, f.val, false) {
+                    let v = p.t.nodes[f.val].value.clone()
+                    if one_of(v, ["string", "number", "boolean"]) || (!call && one_of(v, ["choice", "environment"])) { x.ty = v }
+                    else if call { wrong(mut p, f.val, "invalid value ${q(v)} for input type of workflow_call event. it must be one of \"boolean\", \"number\", or \"string\"") }
+                    else { wrong(mut p, f.val, "input type of workflow_dispatch event must be one of \"string\", \"number\", \"boolean\", \"choice\", \"environment\" but got ${q(v)}") }
+                }
+            },
+            _ => {
+                if !call && f.id == "options" { x.options = strings(mut p, "options", f.val, false) }
+                else if call { unexpected(mut p, f.key, "inputs at workflow_call event", ["description", "required", "default", "type"]) }
+                else { unexpected(mut p, f.key, "inputs", ["description", "required", "default"]) }
+            },
+        }
+    }
+    if call && !typed { wrong_text(mut p, e.key, "\"type\" is missing at ${q(e.key.v)} input of workflow_call event") }
+    x
+}
+
+priv fn named(mut p: Reading, secret: bool, e: Entry) -> Named {
+    let x = Named { id: e.id.clone(), name: e.key.clone(), description: .None, value: .None, required: false }
+    for f in entries(mut p, if secret { "secret of workflow_call event" } else { "output of workflow_call event" }, e.val, true, true) {
+        if f.id == "description" { x.description = .Some(string(mut p, f.val, true)) }
+        else if secret && f.id == "required" { x.required = p.t.nodes[f.val].value == "true"; let _ = boolean(mut p, f.val) }
+        else if !secret && f.id == "value" { x.value = .Some(string(mut p, f.val, false)) }
+        else if secret { unexpected(mut p, f.key, "secrets", ["description", "required"]) }
+        else { unexpected(mut p, f.key, "outputs at workflow_call event", ["description", "value"]) }
+    }
+    if !secret && x.value is .None { wrong_text(mut p, e.key, "\"value\" is missing at ${q(e.key.v)} output of workflow_call event") }
+    x
+}
+
+priv fn event(mut p: Reading, e: Entry) -> Option<Event> {
+    let x = Event { name: e.key.clone() }
+    match e.id {
+        "schedule" => {
+            if !check_list(mut p, "schedule", e.val, false) { return .None }
+            for k in kids(p, e.val) {
+                let (cron, zone): (Option<Text>, Option<Text>) = (.None, .None)
+                for f in entries(mut p, "element of \"schedule\" section", k, false, true) {
+                    if f.id == "cron" { let s = string(mut p, f.val, false); if s.v != "" { cron = .Some(s) } }
+                    else if f.id == "timezone" { let s = string(mut p, f.val, false); if s.v != "" { zone = .Some(s) } }
+                    else { unexpected(mut p, f.key, "element of \"schedule\" section", ["cron", "timezone"]) }
+                }
+                if cron is .Some(c) { x.crons.push(c); if zone is .Some(z) { x.zones.push(z) } }
+            }
+        },
+        "workflow_dispatch" => for f in section(mut p, e.id, e.val, true, true) {
+            if f.id != "inputs" { unexpected(mut p, f.key, e.id, ["inputs"]); continue }
+            for i in section(mut p, "inputs", f.val, true, false) { x.inputs.push(input(mut p, false, i)) }
+        },
+        "repository_dispatch" => for f in section(mut p, e.id, e.val, true, true) {
+            if f.id == "types" { x.types = string_or_list(mut p, "types", f.val) } else { unexpected(mut p, f.key, e.id, ["types"]) }
+        },
+        "workflow_call" => for f in section(mut p, e.id, e.val, true, true) {
+            match f.id {
+                "inputs" => for i in section(mut p, "inputs", f.val, true, false) { x.inputs.push(input(mut p, true, i)) },
+                "secrets" => { let all: Vec<Named> = []; for i in section(mut p, "secrets", f.val, true, false) { all.push(named(mut p, true, i)) }; x.secrets = .Some(all) },
+                "outputs" => for i in section(mut p, "outputs", f.val, true, false) { x.outputs.push(named(mut p, false, i)) },
+                _ => unexpected(mut p, f.key, e.id, ["inputs", "secrets", "outputs"]),
+            }
+        },
+        "image_version" => for f in section(mut p, e.id, e.val, true, true) {
+            if f.id == "names" { x.types = strings(mut p, "names", f.val, false) }
+            else if f.id == "versions" { x.versions = strings(mut p, "versions", f.val, false) }
+            else { unexpected(mut p, f.key, e.id, ["names", "versions"]) }
+        },
+        _ => for f in section(mut p, e.id, e.val, true, true) {
+            if f.id == "types" { x.types = string_or_list(mut p, "types", f.val) }
+            else if f.id == "workflows" { x.workflows = string_or_list(mut p, "workflows", f.val) }
+            else if one_of(f.id, ["branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore"]) { x.filters.push(Filter { name: f.key.clone(), values: string_or_list(mut p, f.id, f.val) }) }
+            else { unexpected(mut p, f.key, e.id, ["types", "branches", "branches-ignore", "tags", "tags-ignore", "paths", "paths-ignore", "workflows"]) }
+        },
+    }
+    .Some(x)
+}
+
+priv fn bare_event(mut p: Reading, n: u64) -> Option<Event> {
+    let s = string(mut p, n, false)
+    if s.v == "" { return .None }
+    if s.v == "schedule" { wrong(mut p, n, "schedule event must be configured with mapping"); return .None }
+    .Some(Event { name: s })
+}
+
+priv fn events(mut p: Reading, n: u64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    match kind_of(p, n) {
+        .Scalar => if bare_event(mut p, n) is .Some(e) { out.push(e) },
+        .Map => for e in section(mut p, "on", n, false, true) { if event(mut p, e) is .Some(x) { out.push(x) } },
+        .Seq => {
+            if kids(p, n).len() == 0 { wrong(mut p, n, "\"on\" section should not be empty") }
+            for k in kids(p, n) { if bare_event(mut p, k) is .Some(e) { out.push(e) } }
+        },
+    }
+    out
+}
+
+priv fn permissions(mut p: Reading, n: u64) -> Perms {
+    if kind_of(p, n) == .Scalar { return Perms { all: .Some(string(mut p, n, false)), scopes: [] } }
+    Perms { all: .None, scopes: pairs(mut p, "permissions", n, true, false) }
+}
+
+priv fn vars(mut p: Reading, n: u64) -> Vars {
+    if kind_of(p, n) == .Scalar { return Vars { list: [], expr: expression(mut p, n, "mapping value for \"env\" section") } }
+    Vars { list: pairs(mut p, "env", n, false, true), expr: .None }
+}
+
+priv fn defaults(mut p: Reading, n: u64) -> Defaults {
+    let x = Defaults {}
+    let has = false
+    for e in section(mut p, "defaults", n, false, true) {
+        if e.id != "run" { unexpected(mut p, e.key, "defaults", ["run"]); continue }
+        has = true
+        for f in section(mut p, "run", e.val, false, true) {
+            if f.id == "shell" { x.shell = .Some(string(mut p, f.val, false)) }
+            else if f.id == "working-directory" { x.dir = .Some(string(mut p, f.val, false)) }
+            else { unexpected(mut p, f.key, "run", ["shell", "working-directory"]) }
+        }
+    }
+    if !has { wrong(mut p, n, "\"defaults\" section should have \"run\" section") }
+    x
+}
+
+priv fn concurrency(mut p: Reading, key: Text, n: u64) -> Lock {
+    let x = Lock {}
+    if kind_of(p, n) == .Scalar { x.group = .Some(string(mut p, n, false)); return x }
+    for e in section(mut p, "concurrency", n, false, true) {
+        if e.id == "group" { x.group = .Some(string(mut p, e.val, false)) }
+        else if e.id == "cancel-in-progress" { x.cancel = boolean(mut p, e.val) }
+        else { unexpected(mut p, e.key, "concurrency", ["group", "cancel-in-progress"]) }
+    }
+    if x.group is .None { wrong_text(mut p, key, "group name is missing in \"concurrency\" section") }
+    x
+}
+
+priv fn raw(mut p: Reading, n: u64) -> Raw {
+    let x = p.t.nodes[n]
+    let r = Raw { kind: x.kind, v: x.value.clone(), keys: [], kids: [], line: x.line, col: x.col }
+    match r.kind {
+        .Scalar => {},
+        .Seq => for k in kids(p, n) { r.kids.push(raw(mut p, k)) },
+        .Map => for e in entries(mut p, "matrix row value", n, true, false) { r.keys.push(e.id.clone()); r.kids.push(raw(mut p, e.val)) },
+    }
+    r
+}
+
+priv fn combos(mut p: Reading, name: str, n: u64) -> Option<Combos> {
+    if kind_of(p, n) == .Scalar { return .Some(Combos { expr: expression(mut p, n, "array of matrix combination"), list: [] }) }
+    if !check_list(mut p, name, n, false) { return .None }
+    let out: Vec<Combo> = []
+    for k in kids(p, n) {
+        if kind_of(p, k) == .Scalar {
+            if expression(mut p, k, "mapping of matrix combination") is .Some(e) { out.push(Combo { expr: .Some(e), assigns: [] }) }
+            continue
+        }
+        let assigns: Vec<Assign> = []
+        for e in entries(mut p, "element in ${q(name)} section", k, false, false) { assigns.push(Assign { id: e.id.clone(), name: e.key.clone(), value: raw(mut p, e.val) }) }
+        out.push(Combo { expr: .None, assigns })
+    }
+    .Some(Combos { expr: .None, list: out })
+}
+
+priv fn matrix(mut p: Reading, key: Text, n: u64) -> Matrix {
+    if kind_of(p, n) == .Scalar { return Matrix { line: p.t.nodes[n].line, col: p.t.nodes[n].col, scalar: true, expr: expression(mut p, n, "matrix") } }
+    let m = Matrix { line: key.line, col: key.col }
+    for e in section(mut p, "matrix", n, false, false) {
+        if e.id == "include" { m.include = combos(mut p, "include", e.val); continue }
+        if e.id == "exclude" { m.exclude = combos(mut p, "exclude", e.val); continue }
+        let row = Row { name: e.key.clone(), id: e.id.clone(), expr: .None, values: [], listed: false }
+        if kind_of(p, e.val) == .Scalar { row.expr = expression(mut p, e.val, "array value for matrix variations"); m.rows.push(row); continue }
+        if !check_list(mut p, "matrix values", e.val, false) { continue }
+        row.listed = true
+        for k in kids(p, e.val) { row.values.push(raw(mut p, k)) }
+        m.rows.push(row)
+    }
+    m
+}
+
+priv fn credentials(mut p: Reading, key: Text, n: u64) -> Option<Creds> {
+    if maybe_expression(p, n) is .Some(e) { return .Some(Creds { expr: .Some(e) }) }
+    let c = Creds {}
+    for e in section(mut p, "credentials", n, false, true) {
+        if e.id == "username" { c.user = .Some(string(mut p, e.val, false)) }
+        else if e.id == "password" { c.password = .Some(string(mut p, e.val, false)) }
+        else { unexpected(mut p, e.key, "credentials", ["username", "password"]) }
+    }
+    if c.user is .None || c.password is .None { wrong_text(mut p, key, "both \"username\" and \"password\" must be specified in \"credentials\" section"); return .None }
+    .Some(c)
+}
+
+priv fn container(mut p: Reading, sec: str, key: Text, n: u64) -> Container {
+    let c = Container { name: key.v.clone() }
+    if kind_of(p, n) == .Scalar { c.image = .Some(string(mut p, n, false)); return c }
+    let known: Vec<str> = ["image", "credentials", "env", "ports", "volumes", "options"]
+    if sec == "services" { known.push("command"); known.push("entrypoint") }
+    for e in section(mut p, sec, n, false, true) {
+        if !known.contains(e.id) { unexpected(mut p, e.key, sec, known); continue }
+        match e.id {
+            "image" => c.image = .Some(string(mut p, e.val, false)),
+            "credentials" => c.creds = credentials(mut p, e.key, e.val),
+            "env" => c.env = .Some(vars(mut p, e.val)),
+            "ports" | "volumes" => for t in strings(mut p, e.id, e.val, true) { c.rest.push(t.clone()) },
+            _ => c.rest.push(string(mut p, e.val, true)),
+        }
+    }
+    if c.image is .None { wrong_text(mut p, key, "\"image\" is missing in ${q(sec)} section") }
+    c
+}
+
+priv const STEP_KEYS: str = " id if name env continue-on-error timeout-minutes "
+
+priv fn step(mut p: Reading, n: u64) -> Step {
+    let s = Step {}
+    let es = entries(mut p, "element of \"steps\" section", n, false, true)
+    let kind = ""
+    for e in es {
+        match e.id {
+            "id" => s.id = .Some(string(mut p, e.val, false)),
+            "if" => s.cond = .Some(string(mut p, e.val, false)),
+            "name" => s.name = .Some(string(mut p, e.val, true)),
+            "env" => s.env = .Some(vars(mut p, e.val)),
+            "continue-on-error" => s.carry_on = boolean(mut p, e.val),
+            "timeout-minutes" => s.timeout = number(mut p, e.val, "float number literal", false, "timeout-minutes"),
+            "uses" => kind = if p.t.nodes[e.val].value.starts_with("docker://") { "docker" } else { "action" },
+            "run" => kind = "run",
+            _ => {},
+        }
+    }
+    if kind == "" { wrong(mut p, n, "step must run script with \"run\" section or run action with \"uses\" section"); return s }
+    for e in es {
+        if STEP_KEYS.contains(" ${e.id} ") { continue }
+        if kind == "run" {
+            match e.id {
+                "run" => s.run = .Some(string(mut p, e.val, false)),
+                "shell" => s.shell = .Some(string(mut p, e.val, false)),
+                "working-directory" => s.dir = .Some(string(mut p, e.val, false)),
+                _ => unexpected(mut p, e.key, "step to run shell command", ["id", "if", "name", "env", "continue-on-error", "timeout-minutes", "run", "shell", "working-directory"]),
+            }
+        } else if e.id == "uses" { s.uses = .Some(string(mut p, e.val, false)) }
+        else if e.id == "with" {
+            for f in section(mut p, "with", e.val, false, false) {
+                if kind == "docker" && f.id == "entrypoint" { s.entrypoint = .Some(string(mut p, f.val, false)) }
+                else if kind == "docker" && f.id == "args" { s.args = .Some(string(mut p, f.val, true)) }
+                else { s.inputs.push(Pair { id: f.id.clone(), name: f.key.clone(), value: string(mut p, f.val, true) }) }
+            }
+        } else { unexpected(mut p, e.key, "step to execute action", ["id", "if", "name", "env", "continue-on-error", "timeout-minutes", "uses", "with"]) }
+    }
+    s
+}
+
+priv fn runner(mut p: Reading, n: u64) -> Runner {
+    if maybe_expression(p, n) is .Some(e) { return Runner { expr: .Some(e) } }
+    if kind_of(p, n) != .Map { return Runner { labels: string_or_list(mut p, "runs-on", n) } }
+    let r = Runner {}
+    for e in section(mut p, "runs-on", n, false, true) {
+        if e.id == "labels" {
+            if maybe_expression(p, e.val) is .Some(x) { r.expr = .Some(x); continue }
+            r.labels = string_or_list(mut p, "labels", e.val)
+        } else if e.id == "group" { r.group = .Some(string(mut p, e.val, false)) }
+        else { unexpected(mut p, e.key, "runs-on", ["labels", "group"]) }
+    }
+    r
+}
+
+priv fn job(mut p: Reading, top: Entry) -> Job {
+    let id = top.key.clone()
+    let j = Job { key: top.id.clone(), id: id.clone() }
+    let (steps_only, call_only, uses): (Option<Text>, Option<Text>, Option<Text>) = (.None, .None, .None)
+    let (inputs, secrets, inherit): (Vec<Pair>, Vec<Pair>, bool) = ([], [], false)
+    for e in entries(mut p, "${q(id.v)} job", top.val, false, true) {
+        let (k, v) = (e.key.clone(), e.val)
+        if one_of(e.id, ["runs-on", "environment", "outputs", "env", "defaults", "steps", "timeout-minutes", "continue-on-error", "container"]) { steps_only = .Some(k.clone()) }
+        if one_of(e.id, ["uses", "with", "secrets"]) { call_only = .Some(k.clone()) }
+        match e.id {
+            "name" => j.name = .Some(string(mut p, v, true)),
+            "needs" => j.needs = string_or_list(mut p, "needs", v),
+            "runs-on" => j.runs_on = .Some(runner(mut p, v)),
+            "permissions" => j.perms = .Some(permissions(mut p, v)),
+            "environment" => {
+                if kind_of(p, v) == .Scalar { j.environment.push(string(mut p, v, false)); continue }
+                let has = false
+                for f in section(mut p, "environment", v, false, true) {
+                    if f.id == "name" { has = true; j.environment.push(string(mut p, f.val, false)) }
+                    else if f.id == "url" { j.url = .Some(string(mut p, f.val, false)) }
+                    else if f.id == "deployment" { let _ = boolean(mut p, f.val) }
+                    else { unexpected(mut p, f.key, "environment", ["deployment", "name", "url"]) }
+                }
+                if !has { wrong_text(mut p, k, "name is missing in \"environment\" section") }
+            },
+            "concurrency" => j.lock = .Some(concurrency(mut p, k, v)),
+            "outputs" => { j.outputs = pairs(mut p, "outputs", v, false, true); if j.outputs.len() == 0 { wrong(mut p, v, "\"outputs\" section should not be empty") } },
+            "env" => j.env = .Some(vars(mut p, v)),
+            "defaults" => j.defaults = .Some(defaults(mut p, v)),
+            "if" => j.cond = .Some(string(mut p, v, false)),
+            "steps" => if check_list(mut p, "steps", v, false) {
+                let all: Vec<Step> = []
+                for s in kids(p, v) { all.push(step(mut p, s)) }
+                j.steps = .Some(all)
+            },
+            "timeout-minutes" => j.timeout = number(mut p, v, "float number literal", false, "timeout-minutes"),
+            "strategy" => for f in section(mut p, "strategy", v, false, true) {
+                if f.id == "matrix" { j.matrix = .Some(matrix(mut p, f.key, f.val)) }
+                else if f.id == "fail-fast" { j.fail_fast = boolean(mut p, f.val) }
+                else if f.id == "max-parallel" { j.parallel = number(mut p, f.val, "integer literal", true, "max-parallel") }
+                else { unexpected(mut p, f.key, "strategy", ["matrix", "fail-fast", "max-parallel"]) }
+            },
+            "continue-on-error" => j.carry_on = boolean(mut p, v),
+            "container" => j.container = .Some(container(mut p, "container", k, v)),
+            "services" => if maybe_expression(p, v) is .Some(x) { j.services_expr = .Some(x) } else {
+                for f in section(mut p, "services", v, false, false) { j.services.push(container(mut p, "services", f.key, f.val)) }
+            },
+            "uses" => uses = .Some(string(mut p, v, false)),
+            "with" => inputs = pairs(mut p, "with", v, false, true),
+            "secrets" => {
+                if kind_of(p, v) != .Scalar { secrets = pairs(mut p, "secrets", v, false, true) }
+                else if p.t.nodes[v].value == "inherit" { inherit = true }
+                else { let t = p.t.nodes[v].value.clone(); wrong(mut p, v, "expected mapping node for secrets or \"inherit\" string node but found ${q(t)} node") }
+            },
+            "snapshot" => {
+                if kind_of(p, v) == .Scalar { let _ = string(mut p, v, false); continue }
+                if kind_of(p, v) == .Seq { wrong(mut p, v, "\"snapshot\" section value must be string or mapping but found sequence node"); continue }
+                let has = false
+                for f in section(mut p, "snapshot", v, false, true) {
+                    if f.id == "image-name" { has = true; let _ = string(mut p, f.val, false) }
+                    else if f.id == "version" { j.image_version = .Some(string(mut p, f.val, false)) }
+                    else if f.id == "if" { j.image_cond = .Some(string(mut p, f.val, false)) }
+                    else { unexpected(mut p, f.key, "snapshot", ["image-name", "version", "if"]) }
+                }
+                if !has { wrong_text(mut p, k, "\"snapshot\" section must have \"image-name\" configuration") }
+            },
+            _ => unexpected(mut p, k, "job", ["name", "needs", "runs-on", "permissions", "environment", "concurrency", "outputs", "env", "defaults", "if", "steps", "timeout-minutes", "strategy", "continue-on-error", "container", "services", "uses", "with", "secrets", "snapshot"]),
+        }
+    }
+    if uses is .Some(u) {
+        if steps_only is .Some(k) { wrong_text(mut p, k, "when a reusable workflow is called with \"uses\", ${q(k.v)} is not available. only following keys are allowed: \"name\", \"uses\", \"with\", \"secrets\", \"needs\", \"if\", and \"permissions\" in job ${q(id.v)}") }
+        else { j.call = .Some(Call { uses: u, inputs, secrets, inherit }) }
+        return j
+    }
+    if j.steps is .None { wrong_text(mut p, id, "\"steps\" section is missing in job ${q(id.v)}") }
+    if j.runs_on is .None { wrong_text(mut p, id, "\"runs-on\" section is missing in job ${q(id.v)}") }
+    if call_only is .Some(k) { wrong_text(mut p, k, "${q(k.v)} is only available for a reusable workflow call with \"uses\" but \"uses\" is not found in job ${q(id.v)}") }
+    j
+}
+
+pub struct Parsed { pub flow: Workflow, pub found: Vec<Finding> }
+
+/// Reads a workflow, with everything that is wrong in its structure.
+pub fn parse_workflow(src: str) -> Parsed fails { BadYaml } {
+    let r = read(src)?
+    let w = Workflow {}
+    let p = Reading { t: r.tree.clone(), out: [] }
+    for n in r.notes { wrong_at(mut p, n.line, n.col, n.why) }
+    let (line, col) = (r.tree.line, r.tree.col)
+    if r.tree.root is .Some(root) {
+        for e in section(mut p, "workflow", root, false, true) {
+            match e.id {
+                "name" => w.name = .Some(string(mut p, e.val, true)),
+                "on" => w.events = .Some(events(mut p, e.val)),
+                "permissions" => w.perms = .Some(permissions(mut p, e.val)),
+                "env" => w.env = .Some(vars(mut p, e.val)),
+                "defaults" => w.defaults = .Some(defaults(mut p, e.val)),
+                "concurrency" => w.lock = .Some(concurrency(mut p, e.key, e.val)),
+                "run-name" => w.run_name = .Some(string(mut p, e.val, false)),
+                "jobs" => { let all: Vec<Job> = []; for j in section(mut p, "jobs", e.val, false, false) { all.push(job(mut p, j)) }; w.jobs = .Some(all) },
+                _ => unexpected(mut p, e.key, "workflow", ["name", "run-name", "on", "permissions", "env", "defaults", "concurrency", "jobs"]),
+            }
+        }
+        if w.events is .None { wrong_at(mut p, line, col, "\"on\" section is missing in workflow") }
+        if w.jobs is .None { wrong_at(mut p, line, col, "\"jobs\" section is missing in workflow") }
+    } else { wrong_at(mut p, 1, 1, "workflow is empty") }
+    Parsed { flow: w, found: std.mem.take(mut p.out) }
+}

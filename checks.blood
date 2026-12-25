@@ -1,0 +1,250 @@
+namespace actions
+
+/// A message and the character it is about, from 1, or 0 for the whole text.
+priv struct GlobError { why: str, col: u64 }
+
+priv struct Glob { cs: Vec<str>, i: u64, is_ref: bool, prec: bool, out: Vec<GlobError> }
+
+/// The characters of `s`.
+pub fn chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let k = i + 1
+        while k < s.len() && !s.is_char_boundary(k) { k += 1 }
+        out.push(s[i..k].clone())
+        i = k
+    }
+    out
+}
+
+/// The code of the character `c`.
+priv fn code(c: str) -> u64 {
+    if c == "" { return 0 }
+    let b = c.byte(0).to_u64()
+    if b < 128 { return b }
+    let v = if b < 0xE0 { b % 32 } else if b < 0xF0 { b % 16 } else { b % 8 }
+    for i in 1..c.len() { v = v * 64 + c.byte(i).to_u64() % 64 }
+    v
+}
+
+/// `c` as Go writes a character.
+pub fn char_quoted(c: str) -> str {
+    match c { "\n" => "'\\n'", "\r" => "'\\r'", "\t" => "'\\t'", "'" => "'\\''", "\\" => "'\\\\'", _ => "'$c'" }
+}
+
+priv fn Glob.peek(g: Glob) -> str { if g.i < g.cs.len() { g.cs[g.i].clone() } else { "" } }
+
+priv fn Glob.next(mut g: Glob) -> str { let c = g.peek(); if g.i < g.cs.len() { g.i += 1 }; c }
+
+priv fn Glob.bad(mut g: Glob, why: str) {
+    let col = g.i
+    for k in 0..g.i { if g.cs[k] == "\n" { col = 0 } }
+    g.out.push(GlobError { why: why.clone(), col })
+}
+
+priv fn Glob.odd(mut g: Glob, c: str, what: str, why: str) {
+    g.bad("invalid glob pattern. ${if c == "" { "unexpected EOF" } else { "unexpected character ${char_quoted(c)}" }}${if what == "" { "" } else { " while checking $what" }}. $why")
+}
+
+priv fn Glob.not_ref(mut g: Glob, c: str, why: str) {
+    let shown = if c == "\\" { "'\\'" } else if c == "" { "'\\ufffd'" } else { char_quoted(c) }
+    g.bad("character $shown is invalid for branch and tag names. $why. see `man git-check-ref-format` for more details. note that regular expression is unavailable")
+}
+
+priv const REF_RULE: str = "ref name cannot contain spaces, ~, ^, :, [, ?, *"
+
+/// Checks the next part of the pattern. Returns whether there is more.
+priv fn Glob.part(mut g: Glob) -> bool {
+    let c = g.next()
+    let prec = true
+    match c {
+        "\\" => {
+            let n = g.peek()
+            if one_of(n, ["[", "?", "*"]) { c = g.next(); if g.is_ref { let after = g.peek(); g.not_ref(after, REF_RULE) } }
+            else if one_of(n, ["+", "\\", "!"]) { c = g.next() }
+            else if g.is_ref { g.not_ref("\\", "only special characters [, ?, +, *, \\, ! can be escaped with \\"); c = g.next() }
+        },
+        "?" => { if !g.prec { g.odd("?", "special character ? (zero or one)", "the preceding character must not be special character") }; prec = false },
+        "+" => { if !g.prec { g.odd("+", "special character + (one or more)", "the preceding character must not be special character") }; prec = false },
+        "*" => prec = false,
+        "[" => {
+            if g.peek() == "]" {
+                c = g.next()
+                g.odd("]", "content of character match []", "character match must not be empty")
+            } else {
+                let count: u64 = 0
+                loop {
+                    c = g.next()
+                    if c == "]" { break }
+                    if c == "" { g.odd("", "end of character match []", "missing ]"); return false }
+                    if g.peek() != "-" { count += 1; continue }
+                    count += 2
+                    let from = c.clone()
+                    c = g.next()
+                    let to = g.peek()
+                    if to == "]" { c = g.next(); g.odd(c, "character range in []", "end of range is missing"); break }
+                    if to != "" {
+                        c = g.next()
+                        if code(from) > code(c) { g.odd(c, "character range in []", "start of range ${char_quoted(from)} (${code(from)}) is larger than end of range ${char_quoted(c)} (${code(c)})") }
+                    }
+                }
+                if count == 1 { g.odd(c, "character match []", "character match with single character is useless. simply use x instead of [x]") }
+            }
+        },
+        "\r" => { if g.peek() == "\n" { c = g.next() }; g.odd(c, "", "newline cannot be contained") },
+        "\n" => g.odd("\n", "", "newline cannot be contained"),
+        " " | "\t" | "~" | "^" | ":" => if g.is_ref { g.not_ref(c, REF_RULE) },
+        _ => {},
+    }
+    g.prec = prec
+    if g.peek() != "" { return true }
+    if g.is_ref && (c == "/" || c == ".") { g.not_ref(c, "ref name must not end with / and .") }
+    false
+}
+
+/// What is wrong with the pattern `s`, for a branch or tag name or for a file.
+pub fn glob_errors(s: str, is_ref: bool) -> Vec<GlobError> {
+    let g = Glob { cs: chars(s), i: 0, is_ref, prec: false, out: [] }
+    if !is_ref {
+        let p = s.trim()
+        if p != s { g.bad("leading and trailing spaces are not allowed in glob path") }
+        let bare = if p.starts_with("!") { p[1..].clone() } else { p.clone() }
+        if bare == "." || bare == ".." || bare.starts_with("./") || bare.starts_with("../") { g.bad("'.' and '..' are not allowed in glob path") }
+        if g.out.len() > 0 { return std.mem.take(mut g.out) }
+    }
+    let first = g.peek()
+    if first == "/" && is_ref { let _ = g.next(); g.not_ref("/", "ref name must not start with /"); g.prec = true }
+    else if first == "!" {
+        let _ = g.next()
+        if g.peek() == "" { g.odd("!", "! at first character (negate pattern)", "at least one character must follow !"); return std.mem.take(mut g.out) }
+    }
+    while g.part() {}
+    std.mem.take(mut g.out)
+}
+
+priv struct BadCron { why: str }
+
+priv fn cron_number(s: str, names: str) -> u64 fails { BadCron } {
+    let low = std.text.lower(s)
+    if low.len() == 3 && names != "" && !low.contains(" ") {
+        let at = names.find(low) ?? names.len()
+        if at < names.len() && at % 4 == 0 { return at / 4 + if names.starts_with("jan") { 1 } else { 0 } }
+    }
+    let v = std.num.parse_i64(s) ?? fail BadCron { why: "failed to parse int from $s: strconv.Atoi: parsing ${q(s)}: invalid syntax" }
+    if v < 0 { fail BadCron { why: "negative number ($v) not allowed: $s" } }
+    v.to_u64()
+}
+
+/// The values a field of a cron line stands for.
+priv fn cron_field(field: str, low: u64, high: u64, names: str) -> Vec<u64> fails { BadCron } {
+    let out: Vec<u64> = []
+    for e in field.split(",") {
+        if e == "" { continue }
+        let halves = e.split("/")
+        let ends = halves[0].split("-")
+        let (from, to) = (low, high)
+        if ends[0] != "*" && ends[0] != "?" {
+            from = cron_number(ends[0], names)?
+            to = from
+            if ends.len() == 2 { to = cron_number(ends[1], names)? }
+            if ends.len() > 2 { fail BadCron { why: "too many hyphens: $e" } }
+        }
+        let step: u64 = 1
+        if halves.len() == 2 { step = cron_number(halves[1], "")?; if ends.len() == 1 { to = high } }
+        if halves.len() > 2 { fail BadCron { why: "too many slashes: $e" } }
+        if from < low { fail BadCron { why: "beginning of range ($from) below minimum ($low): $e" } }
+        if to > high { fail BadCron { why: "end of range ($to) above maximum ($high): $e" } }
+        if from > to { fail BadCron { why: "beginning of range ($from) beyond end of range ($to): $e" } }
+        if step == 0 { fail BadCron { why: "step of range should be a positive number: $e" } }
+        let v = from
+        while v <= to { if !out.contains(v) { out.push(v) }; v += step }
+    }
+    out
+}
+
+/// What is wrong with a cron line, if anything.
+pub fn cron_error(spec: str) -> Option<str> {
+    let fs: Vec<str> = []
+    for f in spec.replace("\t", " ").split(" ") { if f != "" { fs.push(f.clone()) } }
+    try {
+        if spec == "" { fail BadCron { why: "empty spec string" } }
+        if spec.starts_with("@") { fail BadCron { why: "parser does not accept descriptors: $spec" } }
+        if fs.len() != 5 { fail BadCron { why: "expected exactly 5 fields, found ${fs.len()}: [${std.text.join(fs, " ")}]" } }
+        let minutes = cron_field(fs[0], 0, 59, "")?
+        let hours = cron_field(fs[1], 0, 23, "")?
+        let days = cron_field(fs[2], 1, 31, "")?
+        let months = cron_field(fs[3], 1, 12, "jan feb mar apr may jun jul aug sep oct nov dec")?
+        let week = cron_field(fs[4], 0, 6, "sun mon tue wed thu fri sat")?
+        let all: Vec<u64> = []
+        for h in hours { for m in minutes { all.push(h * 60 + m) } }
+        all.sort()
+        // The first run is looked for after the start of 1 January 1970, a Thursday.
+        let star = days.len() == 31 || week.len() == 7
+        let (d, w) = (days.contains(1), week.contains(4))
+        let today = months.contains(1) && if star { d && w } else { d || w }
+        let k: u64 = if today && all.len() > 0 && all[0] == 0 { 1 } else { 0 }
+        if k + 1 < all.len() && all[k + 1] - all[k] < 5 {
+            return .Some("scheduled job runs too frequently. it runs once per ${(all[k + 1] - all[k]) * 60} seconds. the shortest interval is once every 5 minutes")
+        }
+        .None
+    } catch { BadCron { why } => .Some("invalid CRON format ${q(spec)} in schedule event: $why") }
+}
+
+/// Whether the file path or label `s` matches `pattern`. `*` stops at a `/`, `**` does not.
+pub fn matches(pattern: str, s: str) -> bool {
+    let (p, t) = (chars(pattern), chars(s))
+    match_from(p, 0, t, 0)
+}
+
+priv fn match_from(p: Vec<str>, pi: u64, t: Vec<str>, ti: u64) -> bool {
+    let (i, k) = (pi, ti)
+    while i < p.len() {
+        if p[i] == "*" {
+            let deep = i + 1 < p.len() && p[i + 1] == "*"
+            let next = if deep { i + 2 } else { i + 1 }
+            if deep && next < p.len() && p[next] == "/" && match_from(p, next + 1, t, k) { return true }
+            loop {
+                if match_from(p, next, t, k) { return true }
+                if k >= t.len() || (!deep && t[k] == "/") { return false }
+                k += 1
+            }
+        }
+        if p[i] == "{" {
+            let end = i
+            while end < p.len() && p[end] != "}" { end += 1 }
+            if end < p.len() {
+                let from = i + 1
+                for j in i + 1..end + 1 {
+                    if p[j] != "," && j != end { continue }
+                    let one: Vec<str> = []
+                    for x in from..j { one.push(p[x].clone()) }
+                    for x in end + 1..p.len() { one.push(p[x].clone()) }
+                    if match_from(one, 0, t, k) { return true }
+                    from = j + 1
+                }
+                return false
+            }
+        }
+        if k >= t.len() { return false }
+        if p[i] == "[" {
+            let j = i + 1
+            let not = j < p.len() && (p[j] == "^" || p[j] == "!")
+            if not { j += 1 }
+            let hit = false
+            while j < p.len() && p[j] != "]" {
+                if j + 2 < p.len() && p[j + 1] == "-" && p[j + 2] != "]" { if code(p[j]) <= code(t[k]) && code(t[k]) <= code(p[j + 2]) { hit = true }; j += 3 }
+                else { if p[j] == t[k] { hit = true }; j += 1 }
+            }
+            if hit == not { return false }
+            i = j + 1
+            k += 1
+            continue
+        }
+        if p[i] == "\\" && i + 1 < p.len() { i += 1 } else if p[i] == "?" { if t[k] == "/" { return false }; i += 1; k += 1; continue }
+        if p[i] != t[k] { return false }
+        i += 1
+        k += 1
+    }
+    k == t.len()
+}

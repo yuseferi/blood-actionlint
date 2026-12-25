@@ -1,0 +1,274 @@
+namespace actions
+
+@derive(Copy, Eq)
+pub enum Tok { End, Ident, Str, Int, Float, LParen, RParen, LBracket, RBracket, Dot, Not, Less, LessEq, Greater, GreaterEq, Eq, NotEq, And, Or, Star, Comma }
+
+priv fn Tok.text(t: Tok) -> str {
+    match t {
+        .End => "END", .Ident => "IDENT", .Str => "STRING", .Int => "INTEGER", .Float => "FLOAT", .LParen => "(", .RParen => ")",
+        .LBracket => "[", .RBracket => "]", .Dot => ".", .Not => "!", .Less => "<", .LessEq => "<=", .Greater => ">", .GreaterEq => ">=",
+        .Eq => "==", .NotEq => "!=", .And => "&&", .Or => "||", .Star => "*", .Comma => ",",
+    }
+}
+
+priv struct Token { kind: Tok, text: str, line: u64, col: u64 }
+
+@derive(Copy, Eq)
+pub enum Op { Var, Null, Bool, Int, Float, Str, Prop, Star, Index, Call, Not, Compare, And, Or }
+
+/// One part of an expression. `text` is its name, string or operator; `kids` are indices into [[Expr]].
+pub struct Part { pub op: Op, pub text: str, pub kids: Vec<u64>, pub line: u64, pub col: u64 }
+
+/// A parsed expression, and how many bytes of the text it took with its closing `}}`.
+pub struct Expr { pub parts: Vec<Part>, pub root: u64, pub end: u64 }
+
+pub struct BadExpr { pub why: str, pub line: u64, pub col: u64 }
+
+priv struct Lexer { s: str, i: u64, line: u64, col: u64 }
+
+priv fn peek(x: Lexer) -> u8 { if x.i < x.s.len() { x.s.byte(x.i) } else { 0 } }
+
+priv fn eat(mut x: Lexer) -> u8 {
+    if x.i < x.s.len() {
+        let b = x.s.byte(x.i)
+        x.i += 1
+        if b == 10 { x.line += 1; x.col = 1 } else if b < 128 || b >= 192 { x.col += 1 }
+        while x.i < x.s.len() && x.s.byte(x.i) >= 128 && x.s.byte(x.i) < 192 { x.i += 1 }
+    }
+    peek(x)
+}
+
+priv fn alpha(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) }
+
+priv fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv const DIGITS: str = "'0'..'9'"
+
+priv const PUNCTUATION: str = "''', '}', '(', ')', '[', ']', '.', '!', '<', '>', '=', '&', '|', '*', ',', ' '"
+
+priv fn odd(x: Lexer, place: str, want: str) -> BadExpr {
+    let what = if x.i >= x.s.len() { "EOF" } else {
+        let end = x.i + 1
+        while end < x.s.len() && !x.s.is_char_boundary(end) { end += 1 }
+        "character ${char_quoted(x.s[x.i..end])}"
+    }
+    let note = if peek(x) == 34 { ". do you mean string literals? only single quotes are available for string delimiter" } else { "" }
+    BadExpr { why: "got unexpected $what while lexing $place, expecting $want$note", line: x.line, col: x.col }
+}
+
+priv fn lex(mut x: Lexer) -> Token fails { BadExpr } {
+    let b = peek(x)
+    while b == 32 || b == 10 || b == 13 || b == 9 { b = eat(mut x) }
+    if x.i >= x.s.len() { fail BadExpr { why: "unexpected EOF while lexing expression", line: x.line, col: x.col } }
+    let (from, line, col) = (x.i, x.line, x.col)
+    let kind: Tok = .End
+    if alpha(b) || b == 95 {
+        while alpha(b) || digit(b) || b == 95 || b == 45 { b = eat(mut x) }
+        kind = .Ident
+    } else if digit(b) || b == 45 {
+        kind = lex_number(mut x)?
+    } else if b == 39 {
+        loop {
+            b = eat(mut x)
+            if x.i >= x.s.len() { fail odd(x, "end of string literal", "'''") }
+            if b == 39 { b = eat(mut x); if b != 39 { break } }
+        }
+        kind = .Str
+    } else {
+        let next = eat(mut x)
+        kind = match b {
+            40 => .LParen, 41 => .RParen, 91 => .LBracket, 93 => .RBracket, 46 => .Dot, 42 => .Star, 44 => .Comma,
+            33 => if next == 61 { let _ = eat(mut x); .NotEq } else { .Not },
+            60 => if next == 61 { let _ = eat(mut x); .LessEq } else { .Less },
+            62 => if next == 61 { let _ = eat(mut x); .GreaterEq } else { .Greater },
+            125 => if next == 125 { let _ = eat(mut x); .End } else { fail odd(x, "end marker }}", "'}'") },
+            61 => if next == 61 { let _ = eat(mut x); .Eq } else { fail odd(x, "== operator", "'='") },
+            38 => if next == 38 { let _ = eat(mut x); .And } else { fail odd(x, "&& operator", "'&'") },
+            124 => if next == 124 { let _ = eat(mut x); .Or } else { fail odd(x, "|| operator", "'|'") },
+            _ => { x.i = from; x.line = line; x.col = col; fail odd(x, "expression", "'a'..'z', 'A'..'Z', '_', $DIGITS, $PUNCTUATION") },
+        }
+    }
+    Token { kind, text: x.s[from..x.i].clone(), line, col }
+}
+
+priv fn lex_number(mut x: Lexer) -> Tok fails { BadExpr } {
+    let b = peek(x)
+    let from = x.i
+    let kind: Tok = .Int
+    if b == 45 { b = eat(mut x) }
+    if b == 48 {
+        b = eat(mut x)
+        if b == 120 {
+            b = eat(mut x)
+            let hex: u64 = 0
+            let zero = b == 48
+            while digit(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) { b = eat(mut x); hex += 1; if zero { break } }
+            if hex == 0 { fail odd(x, "hex integer", "$DIGITS, 'a'..'f', 'A'..'F'") }
+            if alpha(b) || digit(b) { fail odd(x, "character following hex integer ${x.s[from..x.i]}", PUNCTUATION) }
+            return kind
+        }
+    } else {
+        if !digit(b) { fail odd(x, "integer part of number", DIGITS) }
+        while digit(b) { b = eat(mut x) }
+    }
+    if b == 46 {
+        b = eat(mut x)
+        if !digit(b) { fail odd(x, "fraction part of float number", DIGITS) }
+        while digit(b) { b = eat(mut x) }
+        kind = .Float
+    }
+    if b == 101 || b == 69 {
+        b = eat(mut x)
+        if b == 45 { b = eat(mut x) }
+        if b == 48 { b = eat(mut x) } else {
+            if !digit(b) { fail odd(x, "exponent part of float number", DIGITS) }
+            while digit(b) { b = eat(mut x) }
+        }
+        kind = .Float
+    }
+    if alpha(b) || digit(b) { fail odd(x, "character following number ${x.s[from..x.i]}", PUNCTUATION) }
+    kind
+}
+
+priv struct Parser { x: Lexer, cur: Token, parts: Vec<Part>, depth: u64 }
+
+priv fn next(mut p: Parser) -> Token fails { BadExpr } {
+    let t = lex(mut p.x)?
+    std.mem.replace(mut p.cur, move t)
+}
+
+priv fn part(mut p: Parser, op: Op, text: str, move kids: Vec<u64>, line: u64, col: u64) -> u64 {
+    p.parts.push(Part { op, text: text.clone(), kids, line, col })
+    p.parts.len() - 1
+}
+
+/// Like [[part]], at the position of the first of `kids`.
+priv fn joined(mut p: Parser, op: Op, text: str, move kids: Vec<u64>) -> u64 {
+    let (line, col) = (p.parts[kids[0]].line, p.parts[kids[0]].col)
+    part(mut p, op, text, move kids, line, col)
+}
+
+priv fn strange(p: Parser, place: str, want: str) -> BadExpr {
+    let what = if p.cur.kind == .End { "end of input" } else { "token \"${p.cur.kind.text()}\"" }
+    BadExpr { why: "unexpected $what while parsing $place. expecting $want", line: p.cur.line, col: p.cur.col }
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { BadExpr } {
+    p.depth += 1
+    if p.depth > 200 { fail BadExpr { why: "the expression is nested too deeply", line: p.cur.line, col: p.cur.col } }
+    let l = parse_and(mut p)?
+    let r = if p.cur.kind == .Or { let _ = next(mut p)?; let r = parse_or(mut p)?; joined(mut p, .Or, "||", [l, r]) } else { l }
+    p.depth -= 1
+    r
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { BadExpr } {
+    let l = parse_compare(mut p)?
+    if p.cur.kind != .And { return l }
+    let _ = next(mut p)?
+    let r = parse_and(mut p)?
+    joined(mut p, .And, "&&", [l, r])
+}
+
+priv fn parse_compare(mut p: Parser) -> u64 fails { BadExpr } {
+    let l = parse_not(mut p)?
+    let k = p.cur.kind
+    if !(k == .Less || k == .LessEq || k == .Greater || k == .GreaterEq || k == .Eq || k == .NotEq) { return l }
+    let _ = next(mut p)?
+    let r = parse_compare(mut p)?
+    joined(mut p, .Compare, k.text(), [l, r])
+}
+
+priv fn parse_not(mut p: Parser) -> u64 fails { BadExpr } {
+    let bangs: Vec<(u64, u64)> = []
+    while p.cur.kind == .Not { let t = next(mut p)?; bangs.push((t.line, t.col)) }
+    let e = parse_postfix(mut p)?
+    for i in 0..bangs.len() { let (line, col) = bangs[bangs.len() - 1 - i]; e = part(mut p, .Not, "!", [e], line, col) }
+    e
+}
+
+priv fn parse_postfix(mut p: Parser) -> u64 fails { BadExpr } {
+    let e = parse_primary(mut p)?
+    loop {
+        if p.cur.kind == .Dot {
+            let _ = next(mut p)?
+            if p.cur.kind == .Star { let _ = next(mut p)?; e = joined(mut p, .Star, "*", [e]) }
+            else if p.cur.kind == .Ident { let t = next(mut p)?; e = joined(mut p, .Prop, std.text.lower(t.text), [e]) }
+            else { fail strange(p, "object property dereference like 'a.b' or array element dereference like 'a.*'", "\"IDENT\", \"*\"") }
+        } else if p.cur.kind == .LBracket {
+            let _ = next(mut p)?
+            let i = parse_or(mut p)?
+            e = joined(mut p, .Index, "[]", [e, i])
+            if p.cur.kind != .RBracket { fail strange(p, "closing bracket ']' for index access", "\"]\"") }
+            let _ = next(mut p)?
+        } else { break }
+    }
+    e
+}
+
+priv fn parse_primary(mut p: Parser) -> u64 fails { BadExpr } {
+    let (line, col) = (p.cur.line, p.cur.col)
+    match p.cur.kind {
+        .Ident => {
+            let name = next(mut p)?.text.clone()
+            if p.cur.kind != .LParen {
+                return if name == "null" { part(mut p, .Null, name, [], line, col) }
+                    else if name == "true" || name == "false" { part(mut p, .Bool, name, [], line, col) }
+                    else { part(mut p, .Var, name, [], line, col) }
+            }
+            let _ = next(mut p)?
+            let args: Vec<u64> = []
+            if p.cur.kind == .RParen { let _ = next(mut p)? } else {
+                loop {
+                    args.push(parse_or(mut p)?)
+                    if p.cur.kind == .Comma { let _ = next(mut p)?; continue }
+                    if p.cur.kind == .RParen { let _ = next(mut p)?; break }
+                    fail strange(p, "arguments of function call", "\",\", \")\"")
+                }
+            }
+            part(mut p, .Call, name, move args, line, col)
+        },
+        .LParen => {
+            let _ = next(mut p)?
+            let e = parse_or(mut p)?
+            if p.cur.kind != .RParen { fail strange(p, "closing ')' of nested expression (...)", "\")\"") }
+            let _ = next(mut p)?
+            e
+        },
+        .Int | .Float => { let op: Op = if p.cur.kind == .Int { .Int } else { .Float }; let t = next(mut p)?; part(mut p, op, t.text, [], line, col) },
+        .Str => { let t = next(mut p)?; let inner = t.text[1..t.text.len() - 1].clone(); let s = inner.replace("''", "'"); part(mut p, .Str, s, [], line, col) },
+        _ => fail strange(p, "variable access, function call, null, bool, int, float or string", "\"IDENT\", \"(\", \"INTEGER\", \"FLOAT\", \"STRING\""),
+    }
+}
+
+/// Parses the text after `${{`, up to and including its `}}`.
+pub fn parse_expr(src: str) -> Expr fails { BadExpr } {
+    let x = Lexer { s: src.clone(), i: 0, line: 1, col: 1 }
+    let cur = lex(mut x)?
+    let p = Parser { x, cur, parts: [], depth: 0 }
+    let root = parse_or(mut p)?
+    if p.cur.kind != .End {
+        let (line, col) = (p.cur.line, p.cur.col)
+        let left: Vec<str> = []
+        while p.cur.kind != .End {
+            left.push(q(p.cur.kind.text()))
+            let _ = try { next(mut p)? } catch { BadExpr { .. } => break }
+        }
+        fail BadExpr { why: "parser did not reach end of input after parsing the expression. ${left.len()} remaining token(s) in the input: ${std.text.join(left, ", ")}", line, col }
+    }
+    let end = p.x.i
+    let parts = std.mem.take(mut p.parts)
+    Expr { parts, root, end }
+}
+
+/// Whether `s` has a `${{ }}` in it.
+pub fn has_expr(s: str) -> bool {
+    let i = s.find("$${{") ?? s.len()
+    i < s.len() && i < (s.find("}}") ?? 0)
+}
+
+/// Whether `s` is one `${{ }}` and nothing else.
+pub fn is_expr(s: str) -> bool {
+    let v = s.trim()
+    v.starts_with("$${{") && v.ends_with("}}") && v.split("$${{").len() == 2
+}

@@ -1,0 +1,544 @@
+namespace actions
+
+/// The type of an expression. An object with an entry in `rest` can have more properties than those named, of that type.
+pub enum Ty {
+    Any
+    Null
+    Num
+    Bool
+    Str
+    Obj { names: Vec<str>, tys: Vec<Ty>, rest: Vec<Ty> }
+    Arr { item: Vec<Ty>, spread: bool }
+}
+
+pub fn open_object() -> Ty { Ty.Obj { names: [], tys: [], rest: [.Any] } }
+
+pub fn map_of(move t: Ty) -> Ty { Ty.Obj { names: [], tys: [], rest: [t] } }
+
+pub fn empty_object() -> Ty { Ty.Obj { names: [], tys: [], rest: [] } }
+
+pub fn list_of(move t: Ty) -> Ty { Ty.Arr { item: [t], spread: false } }
+
+/// An object with exactly `names`, all of type `t`.
+pub fn record(names: Vec<str>, t: Ty) -> Ty {
+    let tys: Vec<Ty> = []
+    for _ in names { tys.push(t.clone()) }
+    Ty.Obj { names: names.clone(), tys, rest: [] }
+}
+
+/// `t` with property `name` set to `p`.
+pub fn Ty.with(t: Ty, name: str, move p: Ty) -> Ty {
+    match t {
+        .Obj { names, tys, rest } => {
+            let (n, y): (Vec<str>, Vec<Ty>) = ([], [])
+            for i in 0..names.len() { if names[i] != name { n.push(names[i].clone()); y.push(tys[i].clone()) } }
+            n.push(name.clone())
+            y.push(p)
+            Ty.Obj { names: n, tys: y, rest: rest.clone() }
+        },
+        _ => t.clone(),
+    }
+}
+
+/// `t` without property `name`.
+pub fn Ty.without(t: Ty, name: str) -> Ty {
+    match t {
+        .Obj { names, tys, rest } => {
+            let (n, y): (Vec<str>, Vec<Ty>) = ([], [])
+            for i in 0..names.len() { if names[i] != name { n.push(names[i].clone()); y.push(tys[i].clone()) } }
+            Ty.Obj { names: n, tys: y, rest: rest.clone() }
+        },
+        _ => t.clone(),
+    }
+}
+
+pub fn Ty.prop(t: Ty, name: str) -> Option<Ty> {
+    match t {
+        .Obj { names, tys, .. } => {
+            for i in 0..names.len() { if names[i] == name { return .Some(tys[i].clone()) } }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn Ty.text(t: Ty) -> str {
+    match t {
+        .Any => "any", .Null => "null", .Num => "number", .Bool => "bool", .Str => "string",
+        .Obj { names, tys, rest } => {
+            if rest.len() > 0 {
+                if rest[0] is .Any { return "object" }
+                return "{string => ${rest[0].text()}}"
+            }
+            let order: Vec<(str, u64)> = []
+            for i in 0..names.len() { order.push((names[i].clone(), i)) }
+            order.sort()
+            let ps: Vec<str> = []
+            for (name, i) in order { ps.push("$name: ${tys[i].text()}") }
+            "{${std.text.join(ps, "; ")}}"
+        },
+        .Arr { item, .. } => "array<${item[0].text()}>",
+    }
+}
+
+/// Whether a value of type `b` can be used where an `a` is wanted.
+pub fn takes(a: Ty, b: Ty) -> bool {
+    if b is .Any { return true }
+    match a {
+        .Any | .Bool => true,
+        .Null => b is .Null,
+        .Num => b is .Num,
+        .Str => b is .Str | .Num,
+        .Arr { item, .. } => match b { .Arr { item: other, .. } => takes(item[0], other[0]), _ => false },
+        .Obj { names, tys, rest } => match b {
+            .Obj { names: n2, tys: t2, rest: r2 } => {
+                if rest.len() > 0 {
+                    if r2.len() > 0 { return takes(rest[0], r2[0]) }
+                    for t in t2 { if !takes(rest[0], t) { return false } }
+                    return true
+                }
+                if r2.len() > 0 {
+                    for t in tys { if !takes(t, r2[0]) { return false } }
+                    return true
+                }
+                for i in 0..n2.len() {
+                    let fits = false
+                    for k in 0..names.len() { if names[k] == n2[i] { fits = takes(tys[k], t2[i]) } }
+                    if !fits { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+/// The type of a value that is either an `a` or a `b`.
+pub fn merge(a: Ty, b: Ty) -> Ty {
+    match a {
+        .Any => .Any,
+        .Null => if b is .Null { .Null } else { .Any },
+        .Num => if b is .Num { .Num } else if b is .Str { .Str } else { .Any },
+        .Bool => if b is .Bool { .Bool } else if b is .Str { .Str } else { .Any },
+        .Str => if b is .Str | .Num | .Bool { .Str } else { .Any },
+        .Arr { item, .. } => match b {
+            .Arr { item: other, .. } => if item[0] is .Any { a.clone() } else if other[0] is .Any { b.clone() } else { list_of(merge(item[0], other[0])) },
+            _ => .Any,
+        },
+        .Obj { names, tys, rest } => match b {
+            .Obj { names: n2, tys: t2, rest: r2 } => {
+                if names.len() == 0 && is_loose(b) { return b.clone() }
+                if n2.len() == 0 && is_loose(a) { return a.clone() }
+                let more: Vec<Ty> = if rest.len() == 0 { r2.clone() } else if r2.len() == 0 { rest.clone() } else { [merge(rest[0], r2[0])] }
+                let (n, y): (Vec<str>, Vec<Ty>) = (names.clone(), tys.clone())
+                for i in 0..n2.len() {
+                    let k: u64 = 0
+                    while k < n.len() && n[k] != n2[i] { k += 1 }
+                    if k < n.len() { let m = merge(y[k], t2[i]); y[k] = m } else {
+                        n.push(n2[i].clone())
+                        y.push(t2[i].clone())
+                        if more.len() > 0 { let m = merge(more[0], t2[i]); more = [m] }
+                    }
+                }
+                Ty.Obj { names: n, tys: y, rest: more }
+            },
+            _ => .Any,
+        },
+    }
+}
+
+pub fn is_loose(t: Ty) -> bool { match t { .Obj { rest, .. } => rest.len() > 0 && rest[0] is .Any, _ => false } }
+
+pub fn is_object(t: Ty) -> bool { match t { .Obj { .. } => true, _ => false } }
+
+pub fn is_list(t: Ty) -> bool { match t { .Arr { .. } => true, _ => false } }
+
+/// The item type of a list, or any.
+pub fn item_of(t: Ty) -> Ty { match t { .Arr { item, .. } => item[0].clone(), _ => .Any } }
+
+priv fn json_type(v: std.json.Value) -> Ty {
+    match v {
+        .Null => .Null,
+        .Bool { .. } => .Bool,
+        .Number { .. } => .Num,
+        .Str { .. } => .Str,
+        .List { items } => {
+            if items.len() == 0 { return list_of(.Any) }
+            let t = json_type(items[0])
+            for i in 1..items.len() { let m = merge(t, json_type(items[i])); t = m }
+            list_of(move t)
+        },
+        .Object { keys, values } => {
+            let t = empty_object()
+            for i in 0..keys.len() { let m = t.with(keys[i], json_type(values[i])); t = m }
+            t
+        },
+    }
+}
+
+/// The types of the contexts that are the same in every workflow.
+pub fn base_contexts() -> Map<str, Ty> {
+    let github = record(["action", "action_path", "action_ref", "action_repository", "action_status", "actor", "actor_id", "api_url", "base_ref", "env", "event_name", "event_path", "graphql_url", "head_ref", "job", "output", "path", "ref", "ref_name", "ref_type", "repository", "repository_id", "repository_owner", "repository_owner_id", "repository_visibility", "repositoryurl", "run_attempt", "run_id", "run_number", "secret_source", "server_url", "sha", "state", "step_summary", "token", "triggering_actor", "workflow", "workflow_ref", "workflow_sha", "workspace"], .Str)
+        .with("artifact_cache_size_limit", .Num).with("retention_days", .Num).with("ref_protected", .Bool).with("event", open_object())
+    let job = empty_object().with("check_run_id", .Num).with("container", record(["id", "network"], .Str)).with("status", .Str)
+        .with("services", map_of(record(["id", "network"], .Str).with("ports", map_of(.Str))))
+    let strategy = open_object().with("fail-fast", .Bool).with("job-index", .Num).with("job-total", .Num).with("max-parallel", .Num)
+    let m: Map<str, Ty> = Map.new()
+    m.insert("github", github)
+    m.insert("env", map_of(.Str))
+    m.insert("job", job)
+    m.insert("steps", empty_object())
+    m.insert("runner", record(["name", "os", "arch", "temp", "tool_cache", "debug", "environment"], .Str))
+    m.insert("secrets", map_of(.Str))
+    m.insert("strategy", strategy)
+    m.insert("matrix", empty_object())
+    m.insert("needs", empty_object())
+    m.insert("inputs", empty_object())
+    m.insert("vars", map_of(.Str))
+    m
+}
+
+priv struct Sig { name: str, ret: Ty, params: Vec<Ty>, more: bool, constant: bool }
+
+priv fn sig(name: str, move ret: Ty, move params: Vec<Ty>, more: bool, constant: bool) -> Sig { Sig { name: name.clone(), ret, params, more, constant } }
+
+priv const FUNCTIONS: str = "\"always\", \"cancelled\", \"case\", \"contains\", \"endswith\", \"failure\", \"format\", \"fromjson\", \"hashfiles\", \"join\", \"startswith\", \"success\", \"tojson\""
+
+priv fn signatures(name: str) -> Vec<Sig> {
+    match name {
+        "contains" => [sig("contains", .Bool, [.Str, .Str], false, true), sig("contains", .Bool, [list_of(.Any), .Any], false, true)],
+        "startswith" => [sig("startsWith", .Bool, [.Str, .Str], false, true)],
+        "endswith" => [sig("endsWith", .Bool, [.Str, .Str], false, true)],
+        "format" => [sig("format", .Str, [.Str, .Any], true, true)],
+        "join" => [sig("join", .Str, [list_of(.Str), .Str], false, true), sig("join", .Str, [list_of(.Str)], false, true)],
+        "tojson" => [sig("toJSON", .Str, [.Any], false, true)],
+        "fromjson" => [sig("fromJSON", .Any, [.Str], false, false)],
+        "hashfiles" => [sig("hashFiles", .Str, [.Str], true, false)],
+        "success" | "always" | "cancelled" | "failure" => [sig(name, .Bool, [], false, false)],
+        "case" => [sig("case", .Any, [.Bool, .Any, .Any], true, true)],
+        _ => [],
+    }
+}
+
+priv fn Sig.text(s: Sig) -> str {
+    let ps: Vec<str> = []
+    for p in s.params { ps.push(p.text()) }
+    "${s.name}(${std.text.join(ps, ", ")}${if s.more { "..." } else { "" }}) -> ${s.ret.text()}"
+}
+
+/// `place` is where the expression is in the workflow, for [[allowed]]. `vars` are the names of the configuration
+/// variables, when the configuration lists them. `script` is set when the value ends up in a script, so that text
+/// from strangers must not be in it.
+priv struct Sema { e: Expr, contexts: Map<str, Ty>, vars: Option<Vec<str>>, script: bool, may: Allowed, errs: Vec<BadExpr>, risk: Vec<str>, risk_at: u64, spread: bool, safe: u64 }
+
+pub struct Checked { pub ty: Ty, pub errs: Vec<BadExpr> }
+
+pub fn check_expr(e: Expr, contexts: Map<str, Ty>, place: str, vars: Option<Vec<str>>, script: bool) -> Checked {
+    let s = Sema { e: e.clone(), contexts: contexts.clone(), vars: vars.clone(), script, may: allowed(place), errs: [], risk: [], risk_at: 0, spread: false, safe: 0 }
+    let ty = check(mut s, e.root)
+    if script { risk_end(mut s) }
+    Checked { ty, errs: std.mem.take(mut s.errs) }
+}
+
+priv fn complain(mut s: Sema, id: u64, why: str) { s.errs.push(BadExpr { why: why.clone(), line: s.e.parts[id].line, col: s.e.parts[id].col }) }
+
+pub fn quoted(xs: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in xs { out.push(std.json.encode(x)) }
+    out.sort()
+    std.text.join(out, ", ")
+}
+
+priv fn check(mut s: Sema, id: u64) -> Ty {
+    let p = s.e.parts[id].clone()
+    let safe = p.op == .Call && one_of(std.text.lower(p.text), ["contains", "startswith", "endswith"])
+    if safe { s.safe += 1 }
+    let ty: Ty = match p.op {
+        .Null => .Null, .Bool => .Bool, .Str => .Str, .Int | .Float => .Num,
+        .Var => check_var(mut s, id, p),
+        .Prop => check_prop(mut s, id, p),
+        .Star => check_star(mut s, id, p),
+        .Index => check_index(mut s, id, p),
+        .Call => check_call(mut s, id, p),
+        .Not => { let t = check(mut s, p.kids[0]); let _ = t; .Bool },
+        .Compare => {
+            let l = check(mut s, p.kids[0])
+            let r = check(mut s, p.kids[1])
+            let same = p.text == "==" || p.text == "!="
+            if !comparable(same, l, r) { complain(mut s, id, "\"${l.text()}\" value cannot be compared to \"${r.text()}\" value with \"${p.text}\" operator") }
+            .Bool
+        },
+        .And | .Or => { let l = narrowed(mut s, p.kids[0], p.op == .Or); let r = check(mut s, p.kids[1]); merge(l, r) },
+    }
+    if s.script { risk_leave(mut s, id, p, safe) }
+    ty
+}
+
+pub fn one_of(s: str, any: [str]) -> bool {
+    for a in any { if a == s { return true } }
+    false
+}
+
+priv fn comparable(same: bool, l: Ty, r: Ty) -> bool {
+    if !same {
+        if l is .Null | .Bool || is_object(l) || is_list(l) { return false }
+        return !(r is .Null | .Bool || is_object(r) || is_list(r))
+    }
+    if l is .Any | .Null { return true }
+    if is_object(l) { return is_object(r) || r is .Null | .Any }
+    if is_list(l) { return if is_list(r) { comparable(true, item_of(l), item_of(r)) } else { r is .Null | .Any } }
+    !is_object(r) && !is_list(r)
+}
+
+/// The type of `id` when it is known to be true, or false.
+priv fn narrowed(mut s: Sema, id: u64, truthy: bool) -> Ty {
+    let p = s.e.parts[id].clone()
+    if (p.op == .And && truthy) || (p.op == .Or && !truthy) {
+        let _ = check(mut s, p.kids[0])
+        return check(mut s, p.kids[1])
+    }
+    if p.op == .Not { return narrowed(mut s, p.kids[0], !truthy) }
+    check(mut s, id)
+}
+
+priv fn check_var(mut s: Sema, id: u64, p: Part) -> Ty {
+    let name = std.text.lower(p.text)
+    if s.contexts.get_cloned(name) is .Some(t) {
+        if !s.may.contexts.contains(name) {
+            let n = s.may.contexts.len()
+            let note = if n == 0 { "no context is available here" } else if n == 1 { "available context is ${quoted(s.may.contexts)}" } else { "available contexts are ${quoted(s.may.contexts)}" }
+            complain(mut s, id, "context \"$name\" is not allowed here. $note. see https://docs.github.com/en/actions/learn-github-actions/contexts#context-availability for more details")
+        }
+        return t
+    }
+    let names = s.contexts.keys()
+    complain(mut s, id, "undefined variable \"${p.text}\". available variables are ${quoted(names)}")
+    .Any
+}
+
+priv fn check_prop(mut s: Sema, id: u64, p: Part) -> Ty {
+    let t = check(mut s, p.kids[0])
+    match t {
+        .Any => .Any,
+        .Obj { rest, .. } => {
+            if t.prop(p.text) is .Some(q) { return q }
+            if rest.len() > 0 {
+                let from = s.e.parts[p.kids[0]].clone()
+                if from.op == .Var && std.text.lower(from.text) == "vars" { check_config_var(mut s, id, p.text) }
+                return rest[0].clone()
+            }
+            complain(mut s, id, "property \"${p.text}\" is not defined in object type ${t.text()}")
+            .Any
+        },
+        .Arr { item, spread } => {
+            if !spread { complain(mut s, id, "receiver of object dereference \"${p.text}\" must be type of object but got \"${t.text()}\""); return .Any }
+            if item[0] is .Any { return t.clone() }
+            if !is_object(item[0]) { complain(mut s, id, "property filtered by \"${p.text}\" at object filtering must be type of object but got \"${item[0].text()}\""); return .Any }
+            let q: Ty = .Any
+            if item[0].prop(p.text) is .Some(x) { q = x } else {
+                match item[0] {
+                    .Obj { rest, .. } => if rest.len() > 0 { q = rest[0].clone() } else { complain(mut s, id, "property \"${p.text}\" is not defined in object type ${item[0].text()} as element of filtered array") },
+                    _ => {},
+                }
+            }
+            Ty.Arr { item: [q], spread: true }
+        },
+        _ => { complain(mut s, id, "receiver of object dereference \"${p.text}\" must be type of object but got \"${t.text()}\""); .Any },
+    }
+}
+
+priv fn check_config_var(mut s: Sema, id: u64, name: str) {
+    let see = "note: see the convention at https://docs.github.com/en/actions/learn-github-actions/variables#naming-conventions-for-configuration-variables"
+    if name.starts_with("github_") { complain(mut s, id, "configuration variable name \"$name\" must not start with the GITHUB_ prefix (case insensitive). $see"); return }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(digit(b) || alpha(b) || b == 95) { complain(mut s, id, "configuration variable name \"$name\" can only contain alphabets, decimal numbers, and '_'. $see"); return }
+    }
+    let known = s.vars.clone()
+    if known is .Some(list) {
+        for v in list { if std.text.lower(v) == name { return } }
+        complain(mut s, id, if list.len() == 0 { "no configuration variable is allowed since the variables list is empty in actionlint.yaml. you may forget adding the variable \"$name\" to the list" }
+            else { "undefined configuration variable \"$name\". defined configuration variables in actionlint.yaml are ${quoted(list)}" })
+    }
+}
+
+priv fn check_star(mut s: Sema, id: u64, p: Part) -> Ty {
+    let t = check(mut s, p.kids[0])
+    match t {
+        .Any => Ty.Arr { item: [.Any], spread: true },
+        .Arr { item, .. } => Ty.Arr { item: item.clone(), spread: true },
+        .Obj { tys, rest, .. } => {
+            if rest.len() > 0 {
+                if rest[0] is .Any || is_object(rest[0]) { return Ty.Arr { item: [rest[0].clone()], spread: true } }
+                complain(mut s, id, "elements of object at receiver of object filtering `.*` must be type of object but got \"${rest[0].text()}\". the type of receiver was \"${t.text()}\"")
+                return .Any
+            }
+            let found = false
+            for x in tys { if is_object(x) { found = true } }
+            if !found { complain(mut s, id, "object type \"${t.text()}\" cannot be filtered by object filtering `.*` since it has no object element"); return .Any }
+            Ty.Arr { item: [.Any], spread: true }
+        },
+        _ => { complain(mut s, id, "receiver of object filtering `.*` must be type of array or object but got \"${t.text()}\""); .Any },
+    }
+}
+
+priv fn check_index(mut s: Sema, id: u64, p: Part) -> Ty {
+    let i = check(mut s, p.kids[1])
+    let t = check(mut s, p.kids[0])
+    match t {
+        .Any => .Any,
+        .Arr { item, .. } => {
+            if i is .Any | .Num { return item[0].clone() }
+            complain(mut s, p.kids[1], "index access of array must be type of number but got \"${i.text()}\"")
+            .Any
+        },
+        .Obj { rest, .. } => {
+            if i is .Any { return .Any }
+            if !(i is .Str) { complain(mut s, p.kids[1], "property access of object must be type of string but got \"${i.text()}\""); return .Any }
+            let lit = s.e.parts[p.kids[1]].clone()
+            if lit.op == .Str {
+                if t.prop(lit.text) is .Some(q) { return q }
+                if rest.len() == 0 { complain(mut s, id, "property \"${lit.text}\" is not defined in object type ${t.text()}") }
+            }
+            if rest.len() > 0 { rest[0].clone() } else { .Any }
+        },
+        _ => { complain(mut s, id, "index access operand must be type of object or array but got \"${t.text()}\""); .Any },
+    }
+}
+
+priv fn ordinal(i: u64) -> str {
+    let end = if i % 10 == 1 && i % 100 != 11 { "st" } else if i % 10 == 2 && i % 100 != 12 { "nd" } else if i % 10 == 3 && i % 100 != 13 { "rd" } else { "th" }
+    "$i$end"
+}
+
+priv struct Misfit { part: u64, why: str }
+
+priv fn misfit(id: u64, p: Part, f: Sig, args: Vec<Ty>) -> Option<Misfit> {
+    let (want, got) = (f.params.len(), args.len())
+    if (f.more && want > got) || (!f.more && want != got) {
+        return .Some(Misfit { part: id, why: "number of arguments is wrong. function \"${f.text()}\" takes ${if f.more { "at least " } else { "" }}$want parameters but $got arguments are given" })
+    }
+    for i in 0..got {
+        let q = f.params[std.num.min(i, want - 1)].clone()
+        if !takes(q, args[i]) {
+            return .Some(Misfit { part: p.kids[i], why: "${ordinal(i + 1)} argument of function call is not assignable. \"${args[i].text()}\" cannot be assigned to \"${q.text()}\". called function type is \"${f.text()}\"" })
+        }
+    }
+    .None
+}
+
+priv fn check_call(mut s: Sema, id: u64, p: Part) -> Ty {
+    let name = std.text.lower(p.text)
+    let sigs = signatures(name)
+    if sigs.len() == 0 { complain(mut s, id, "undefined function \"${p.text}\". available functions are $FUNCTIONS"); return .Any }
+    let args: Vec<Ty> = []
+    for k in p.kids { args.push(check(mut s, k)) }
+    let wrong: Vec<Misfit> = []
+    for f in sigs {
+        if misfit(id, p, f, args) is .Some(m) { wrong.push(m); continue }
+        return check_builtin(mut s, id, p, name, f.ret)
+    }
+    for m in wrong { complain(mut s, m.part, m.why) }
+    .Any
+}
+
+priv fn check_builtin(mut s: Sema, id: u64, p: Part, name: str, ret: Ty) -> Ty {
+    let places = special_places(name)
+    if places.len() > 0 && !s.may.functions.contains(name) {
+        complain(mut s, id, "calling function \"${p.text}\" is not allowed here. \"${p.text}\" is only available in ${quoted(places)}. see https://docs.github.com/en/actions/learn-github-actions/contexts#context-availability for more details")
+    }
+    if name == "case" && p.kids.len() % 2 == 0 { complain(mut s, id, "case() requires an odd number of arguments (pred/value pairs + default) but got ${p.kids.len()}") }
+    if p.kids.len() == 0 { return ret.clone() }
+    let lit = s.e.parts[p.kids[0]].clone()
+    if lit.op != .Str { return ret.clone() }
+    if name == "format" {
+        let n = p.kids.len() - 1
+        let holes = placeholders(lit.text)
+        for i in 0..n { if !holes.contains(i) { complain(mut s, id, "format string ${std.json.encode(lit.text)} does not contain placeholder {$i}. remove argument which is unused in the format string") } }
+        for h in holes { if h >= n { complain(mut s, id, "format string ${std.json.encode(lit.text)} contains placeholder {$h} but only $n arguments are given to format") } }
+    }
+    if name == "fromjson" {
+        try { return json_type(std.json.decode<std.json.Value>(lit.text)?) } catch { std.json.Bad { .. } => complain(mut s, p.kids[0], "broken JSON string is passed to fromJSON()") }
+    }
+    ret.clone()
+}
+
+/// The numbers of the `{0}`-like places of a format string. `{{` and `}}` stand for braces.
+priv fn placeholders(f: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < f.len() {
+        if f.byte(i) == 123 {
+            if i + 1 < f.len() && f.byte(i + 1) == 123 { i += 2; continue }
+            let k = i + 1
+            let n: u64 = 0
+            while k < f.len() && digit(f.byte(k)) && k < i + 10 { n = n * 10 + (f.byte(k) - 48).to_u64(); k += 1 }
+            if k > i + 1 && k < f.len() && f.byte(k) == 125 { if !out.contains(n) { out.push(n) }; i = k }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Text that anyone can write, for example in the title of an issue.
+priv fn risky() -> Vec<str> {
+    ["github.event.issue.title", "github.event.issue.body", "github.event.pull_request.title", "github.event.pull_request.body", "github.event.pull_request.head.ref", "github.event.pull_request.head.label", "github.event.pull_request.head.repo.default_branch", "github.event.comment.body", "github.event.review.body", "github.event.review_comment.body", "github.event.pages.*.page_name", "github.event.commits.*.message", "github.event.commits.*.author.email", "github.event.commits.*.author.name", "github.event.head_commit.message", "github.event.head_commit.author.email", "github.event.head_commit.author.name", "github.event.discussion.title", "github.event.discussion.body", "github.head_ref"]
+}
+
+/// Follows `name` from each of the paths reached so far; without a name, follows every one.
+priv fn risk_step(mut s: Sema, name: Option<str>) {
+    let next: Vec<str> = []
+    for at in s.risk {
+        for r in risky() {
+            if !r.starts_with("$at.") { continue }
+            let tail = r[at.len() + 1..].clone()
+            let head = tail[..(tail.find(".") ?? tail.len())].clone()
+            let fits = match name { .Some(n) => head == n, .None => true }
+            let path = "$at.$head"
+            if fits && !next.contains(path) { next.push(path) }
+        }
+    }
+    s.risk = next
+}
+
+priv fn risk_end(mut s: Sema) {
+    let found: Vec<str> = []
+    let all = risky()
+    for r in s.risk { if all.contains(r) { found.push(r.clone()) } }
+    let why = "through an environment variable. see https://docs.github.com/en/actions/reference/security/secure-use#good-practices-for-mitigating-script-injection-attacks for more details"
+    if found.len() == 1 { complain(mut s, s.risk_at, "\"${found[0]}\" is potentially untrusted. avoid using it directly in inline scripts. instead, pass it $why") }
+    if found.len() > 1 { complain(mut s, s.risk_at, "object filter extracts potentially untrusted properties ${quoted(found)}. avoid using the value directly in inline scripts. instead, pass the value $why") }
+    s.risk = []
+    s.spread = false
+}
+
+priv fn risk_leave(mut s: Sema, id: u64, p: Part, safe: bool) {
+    if s.safe > 0 { if safe { s.safe -= 1 }; return }
+    match p.op {
+        .Var => { risk_end(mut s); if std.text.lower(p.text) == "github" { s.risk = ["github"]; s.risk_at = id } },
+        .Prop => risk_step(mut s, .Some(p.text.clone())),
+        .Index => {
+            let lit = s.e.parts[p.kids[1]].clone()
+            if lit.op == .Str { risk_step(mut s, .Some(lit.text.clone())) }
+            else if s.spread { s.spread = false }
+            else { risk_step(mut s, .Some("*")) }
+        },
+        .Star => { s.spread = true; risk_step(mut s, .None) },
+        _ => risk_end(mut s),
+    }
+}
+
+/// Whether the value of `id` can never change.
+pub fn is_constant(e: Expr, id: u64) -> bool {
+    let p = e.parts[id].clone()
+    match p.op {
+        .Null | .Bool | .Int | .Float | .Str => true,
+        .Var | .Prop | .Star | .Index => false,
+        .Not | .Compare | .And | .Or => { for k in p.kids { if !is_constant(e, k) { return false } }; true },
+        .Call => {
+            for k in p.kids { if !is_constant(e, k) { return false } }
+            let sigs = signatures(std.text.lower(p.text))
+            sigs.len() > 0 && sigs[0].constant
+        },
+    }
+}

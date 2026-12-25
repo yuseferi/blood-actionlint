@@ -1,0 +1,597 @@
+namespace actions
+
+/// The state of checking one workflow.
+priv struct Check { w: Workflow, world: World, out: Vec<Finding>, ctx: Map<str, Ty>, kind: str }
+
+priv fn say(mut c: Check, t: Text, message: str) { say_at(mut c, t.line, t.col, message) }
+
+priv fn say_at(mut c: Check, line: u64, col: u64, message: str) { c.out.push(Finding { line, col, kind: c.kind.clone(), message: message.clone() }) }
+
+priv fn text_at(line: u64, col: u64) -> Text { Text { v: "", quoted: false, line, col } }
+
+/// Checks `src`. Local actions and workflows are looked up in `world`, see [[World.load]].
+pub fn check_workflow(p: Parsed, world: World) -> Vec<Finding> {
+    let c = Check { w: p.flow.clone(), world: world.clone(), out: p.found.clone(), ctx: base_contexts(), kind: "" }
+    let w = p.flow
+    let jobs: Vec<Job> = w.jobs ?? []
+    c.kind = "events"
+    for e in w.events ?? [] { event_rule(mut c, e) }
+    c.kind = "permissions"
+    permission_rule(mut c, w.perms)
+    c.kind = "env-var"
+    env_rule(mut c, w.env)
+    if w.defaults is .Some(d) { shell_rule(mut c, d.shell, "") }
+    c.kind = "expression"
+    flow_values(mut c, w)
+    for j in jobs {
+        job_rules(mut c, j)
+        c.kind = "expression"
+        job_values(mut c, j, jobs)
+        for s in j.steps ?? [] {
+            step_rules(mut c, s)
+            c.kind = "expression"
+            step_values(mut c, s)
+        }
+        job_end_values(mut c, j)
+    }
+    call_output_values(mut c, w, jobs)
+    c.kind = "job-needs"
+    needs_rule(mut c, jobs)
+    tidy(std.mem.take(mut c.out))
+}
+
+/// Sorts `found` by place and drops what is there twice.
+priv fn tidy(found: Vec<Finding>) -> Vec<Finding> {
+    let order: Vec<(u64, u64, str, u64)> = []
+    for i in 0..found.len() { order.push((found[i].line, found[i].col, found[i].message.clone(), i)) }
+    order.sort()
+    let out: Vec<Finding> = []
+    for (line, col, message, i) in order {
+        if out.len() > 0 { let l = out[out.len() - 1]; if l.line == line && l.col == col && l.message == message { continue } }
+        out.push(found[i].clone())
+    }
+    out
+}
+
+priv fn event_rule(mut c: Check, e: Event) {
+    let name = e.name.v
+    match name {
+        "schedule" => {
+            for t in e.crons { if cron_error(t.v) is .Some(why) { say(mut c, t, why) } }
+            for z in e.zones { if one_of(std.text.lower(z.v), ["utc", "local"]) || !zones().contains("\n${z.v}\n") { say(mut c, z, "invalid timezone ${q(z.v)} in schedule event. it must be a valid IANA timezone name") } }
+        },
+        "repository_dispatch" => {},
+        "image_version" => { c.kind = "glob"; for v in e.versions { globs(mut c, v, true) }; c.kind = "events" },
+        "workflow_dispatch" => dispatch_rule(mut c, e),
+        "workflow_call" => for i in e.inputs {
+            if i.default is .Some(d) {
+                if !has_expr(d.v) {
+                    if i.ty == "number" && !is_number(d.v) { say(mut c, d, "input of workflow_call event ${q(i.name.v)} is typed as number but its default value ${q(d.v)} cannot be parsed as a float number: strconv.ParseFloat: parsing ${q(d.v)}: invalid syntax") }
+                    if i.ty == "boolean" && !one_of(std.text.lower(d.v), ["true", "false"]) { say(mut c, d, "input of workflow_call event ${q(i.name.v)} is typed as boolean. its default value must be true or false but got ${q(d.v)}") }
+                }
+                if i.required { say(mut c, d, "input ${q(i.name.v)} of workflow_call event has the default value ${q(d.v)}, but it is also required. if an input is marked as required, its default value will never be used") }
+            }
+        },
+        _ => webhook_rule(mut c, e),
+    }
+}
+
+priv fn dispatch_rule(mut c: Check, e: Event) {
+    for i in e.inputs {
+        if i.ty == "choice" {
+            if i.options.len() == 0 { say(mut c, i.name, "input type of ${q(i.id)} is \"choice\" but \"options\" is not set"); continue }
+            let (seen, all): (Vec<str>, Vec<str>) = ([], [])
+            for o in i.options {
+                all.push(o.v.clone())
+                if seen.contains(o.v) { say(mut c, o, "option ${q(o.v)} is duplicated in options of ${q(i.id)} input") } else { seen.push(o.v.clone()) }
+            }
+            if i.default is .Some(d) { if !seen.contains(d.v) { say(mut c, d, "default value ${q(d.v)} of ${q(i.id)} input is not included in its options ${q(listed(all))}") } }
+            continue
+        }
+        if i.options.len() > 0 { say(mut c, i.name, "\"options\" can not be set to ${q(i.id)} input because its input type is not \"choice\"") }
+        if i.default is .Some(d) {
+            if i.ty == "number" && !is_number(d.v) { say(mut c, d, "type of ${q(i.name.v)} input is \"number\" but its default value ${q(d.v)} cannot be parsed as a float number: strconv.ParseFloat: parsing ${q(d.v)}: invalid syntax") }
+            if i.ty == "boolean" && !one_of(std.text.lower(d.v), ["true", "false"]) { say(mut c, d, "type of ${q(i.id)} input is \"boolean\". its default value ${q(d.v)} must be \"true\" or \"false\"") }
+        }
+    }
+    if e.inputs.len() > 25 { say(mut c, e.name, "maximum number of inputs for \"workflow_dispatch\" event is 25 but ${e.inputs.len()} inputs are provided. see https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#providing-inputs") }
+}
+
+priv fn webhook_rule(mut c: Check, e: Event) {
+    let hook = e.name.v.clone()
+    for f in e.filters { c.kind = "glob"; for v in f.values { globs(mut c, v, !f.name.v.starts_with("paths")) } }
+    c.kind = "events"
+    let types = event_types(hook)
+    if types is .None { say(mut c, e.name, "unknown Webhook event ${q(hook)}. see https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#webhook-events for list of all Webhook event names"); return }
+    let known = types ?? []
+    if known.len() == 0 && e.types.len() > 0 { say(mut c, e.name, "\"types\" cannot be specified for ${q(hook)} Webhook event") }
+    else { for t in e.types { if !known.contains(t.v) { say(mut c, t, "invalid activity type ${q(t.v)} for ${q(hook)} Webhook event. available types are ${quoted(known)}") } } }
+    if hook == "workflow_run" { if e.workflows.len() == 0 { say(mut c, e.name, "no workflow is configured for \"workflow_run\" event") } }
+    else if e.workflows.len() > 0 { say(mut c, e.name, "\"workflows\" cannot be configured for ${q(hook)} event. it is only for workflow_run event") }
+    exclusive(mut c, e, "paths", ["push", "pull_request", "pull_request_target"])
+    exclusive(mut c, e, "branches", ["merge_group", "push", "pull_request", "pull_request_target", "workflow_run"])
+    exclusive(mut c, e, "tags", ["push"])
+}
+
+/// Checks a filter and its `-ignore` form, which cannot be used together.
+priv fn exclusive(mut c: Check, e: Event, name: str, only: Vec<str>) {
+    let both: Vec<Text> = []
+    for want in [name.clone(), "$name-ignore"] { for f in e.filters { if f.name.v == want && f.values.len() > 0 { both.push(f.name.clone()) } } }
+    if !only.contains(e.name.v) {
+        for f in both { say(mut c, f, "${q(f.v)} filter is not available for ${e.name.v} event. it is only for ${std.text.join(only, ", ")} ${if only.len() < 2 { "event" } else { "events" }}") }
+        return
+    }
+    if both.len() == 2 {
+        let late = if both[0].line < both[1].line || (both[0].line == both[1].line && both[0].col < both[1].col) { both[1].clone() } else { both[0].clone() }
+        say(mut c, late, "both ${q(both[0].v)} and ${q(both[1].v)} filters cannot be used for the same event ${q(e.name.v)}. note: use '!' to negate patterns")
+    }
+}
+
+priv fn globs(mut c: Check, t: Text, is_ref: bool) {
+    if t.v == "" { return }
+    for e in glob_errors(t.v, is_ref) {
+        let col = t.col + (if t.quoted { 1 } else { 0 }) + (if e.col > 0 { e.col - 1 } else { 0 })
+        say_at(mut c, t.line, col, "${e.why}. note: filter pattern syntax is explained at https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#filter-pattern-cheat-sheet")
+    }
+}
+
+priv fn permission_rule(mut c: Check, p: Option<Perms>) {
+    let x = p ?? { return }
+    if x.all is .Some(a) {
+        if !one_of(a.v, ["write-all", "read-all"]) { say(mut c, a, "${q(a.v)} is invalid for permission for all the scopes. available values are \"read-all\", \"write-all\" or {}") }
+        return
+    }
+    let names: Vec<str> = ["actions", "artifact-metadata", "attestations", "checks", "contents", "deployments", "discussions", "id-token", "issues", "models", "packages", "pages", "pull-requests", "repository-projects", "security-events", "statuses"]
+    for s in x.scopes {
+        if !names.contains(s.name.v) { say(mut c, s.name, "unknown permission scope ${q(s.name.v)}. all available permission scopes are ${quoted(names)}"); continue }
+        let values: Vec<str> = match s.name.v { "id-token" => ["write", "none"], "models" => ["read", "none"], _ => ["read", "write", "none"] }
+        if !values.contains(s.value.v) { say(mut c, s.value, "${q(s.value.v)} is invalid as permission of scope ${q(s.name.v)}. available values are ${listed(values)}") }
+    }
+}
+
+priv fn env_rule(mut c: Check, e: Option<Vars>) {
+    let x = e ?? { return }
+    for v in x.list {
+        let n = v.name.v
+        if !has_expr(n) && (n.contains("&") || n.contains("=") || n.contains(" ")) { say(mut c, v.name, "environment variable name ${q(n)} is invalid. '&', '=' and spaces should not be contained") }
+    }
+}
+
+/// `os` is `windows`, `unix` or empty when it is not known.
+priv fn shell_rule(mut c: Check, shell: Option<Text>, os: str) {
+    let t = shell ?? { return }
+    if t.v.contains("{0}") || has_expr(t.v) { return }
+    let known: Vec<str> = match os { "windows" => ["bash", "pwsh", "python", "cmd", "powershell"], "unix" => ["bash", "pwsh", "python", "sh"], _ => ["bash", "pwsh", "python", "sh", "cmd", "powershell"] }
+    let name = std.text.lower(t.v)
+    if known.contains(name) { return }
+    let place = if os == "" || !one_of(name, ["bash", "pwsh", "python", "sh", "cmd", "powershell"]) { "" } else if os == "windows" { " on Windows" } else { " on macOS or Linux" }
+    let kind = std.mem.replace(mut c.kind, "shell-name")
+    say(mut c, t, "shell name ${q(t.v)} is invalid$place. available names are ${quoted(known)}")
+    c.kind = kind
+}
+
+priv fn runner_os(r: Option<Runner>) -> str {
+    let out = ""
+    let x = r ?? { return "" }
+    for t in x.labels {
+        let l = std.text.lower(t.v)
+        let os = if l.starts_with("windows-") || l == "windows" { "windows" } else if l.starts_with("macos-") || l.starts_with("ubuntu-") || l == "macos" || l == "linux" { "unix" } else { continue }
+        if out != "" && out != os { return "" }
+        out = os
+    }
+    out
+}
+
+priv fn id_ok(s: str) -> bool {
+    if s == "" { return true }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(alpha(b) || b == 95 || (i > 0 && (digit(b) || b == 45))) { return false }
+    }
+    true
+}
+
+priv fn id_rule(mut c: Check, t: Text, what: str) {
+    if has_expr(t.v) || id_ok(t.v) { return }
+    say(mut c, t, "invalid $what ID ${q(t.v)}. $what ID must start with a letter or _ and contain only alphanumeric characters, -, or _")
+}
+
+priv fn cond_rule(mut c: Check, cond: Option<Text>) {
+    let t = cond ?? { return }
+    let none = t.v.len()
+    let (s, e) = (t.v.find("$${{") ?? none, t.v.find("}}") ?? none)
+    let inner = t.v.clone()
+    if s < none && e < none {
+        if s > 0 || e + 2 < none || t.v.split("$${{").len() > 2 { say(mut c, t, "if: condition ${q(t.v)} is always evaluated to true because extra characters are around $${{ }}"); return }
+        inner = t.v[3..e].clone()
+    }
+    let x = inner.trim()
+    // A wrong expression is reported by the expression check.
+    let p = try { parse_expr("$x}}")? } catch { BadExpr { .. } => return }
+    if is_constant(p, p.root) { say(mut c, t, "constant expression ${q(x)} in condition. remove the if: section") }
+}
+
+priv fn job_rules(mut c: Check, j: Job) {
+    c.kind = "matrix"
+    if j.matrix is .Some(m) { if !m.scalar { matrix_rule(mut c, m) } }
+    c.kind = "credentials"
+    if j.container is .Some(x) { password_rule(mut c, x, "\"container\" section") }
+    for s in j.services { password_rule(mut c, s, "${q(s.name)} service") }
+    if j.runs_on is .Some(_) { if j.defaults is .Some(d) { shell_rule(mut c, d.shell, runner_os(j.runs_on)) } }
+    c.kind = "runner-label"
+    if j.runs_on is .Some(r) { label_rule(mut c, r, j.matrix) }
+    c.kind = "job-needs"
+    let needs: Vec<str> = []
+    for n in j.needs {
+        let id = std.text.lower(n.v)
+        if needs.contains(id) { say(mut c, n, "job ID ${q(n.v)} duplicates in \"needs\" section. note that job ID is case insensitive") } else if id != "" { needs.push(id) }
+    }
+    c.kind = "env-var"
+    env_rule(mut c, j.env)
+    if j.container is .Some(x) { env_rule(mut c, x.env) }
+    for s in j.services { env_rule(mut c, s.env) }
+    c.kind = "id"
+    id_rule(mut c, j.id, "job")
+    for n in j.needs { id_rule(mut c, n, "job") }
+    let seen: Map<str, Text> = Map.new()
+    for s in j.steps ?? [] {
+        if s.id is .Some(t) {
+            id_rule(mut c, t, "step")
+            let id = std.text.lower(t.v)
+            if seen.lookup(id) is .Some(p) { say(mut c, t, "step ID ${q(t.v)} duplicates. previously defined at line:${p.line},col:${p.col}. step ID must be unique within a job. note that step ID is case insensitive") } else { seen.insert(id, t.clone()) }
+        }
+    }
+    c.kind = "glob"
+    if j.image_version is .Some(v) { globs(mut c, v, true) }
+    c.kind = "permissions"
+    permission_rule(mut c, j.perms)
+    c.kind = "workflow-call"
+    if j.call is .Some(x) { call_rule(mut c, x) }
+    c.kind = "if-cond"
+    cond_rule(mut c, j.cond)
+    cond_rule(mut c, j.image_cond)
+    let os = runner_os(j.runs_on)
+    for s in j.steps ?? [] { shell_rule(mut c, s.shell, os) }
+}
+
+priv fn password_rule(mut c: Check, x: Container, place: str) {
+    if x.creds is .Some(k) { if k.password is .Some(p) { if !is_expr(p.v) { say(mut c, p, "\"password\" section in $place should be specified via secrets. do not put password value directly") } } }
+}
+
+priv fn step_rules(mut c: Check, s: Step) {
+    c.kind = "action"
+    if s.uses is .Some(u) { if !has_expr(u.v) { uses_rule(mut c, s, u) } }
+    c.kind = "env-var"
+    env_rule(mut c, s.env)
+    c.kind = "deprecated-commands"
+    if s.run is .Some(r) { old_command_rule(mut c, r) }
+    c.kind = "if-cond"
+    cond_rule(mut c, s.cond)
+}
+
+priv fn is_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13 && b != 11) }
+
+/// Finds `::set-output name=x::y` and the like.
+priv fn old_command_rule(mut c: Check, r: Text) {
+    let s = r.v
+    let i: u64 = 0
+    while i + 2 < s.len() {
+        if s.byte(i) != 58 || s.byte(i + 1) != 58 { i += 1; continue }
+        let from = i + 2
+        let name = ""
+        for n in ["save-state", "set-output", "set-env", "add-path"] { if s[from..].starts_with(n) { name = n.clone() } }
+        i += 1
+        if name == "" { continue }
+        let k = from + name.len()
+        if name != "add-path" {
+            let gap = k
+            while k < s.len() && is_space(s.byte(k)) { k += 1 }
+            if k == gap || !s[k..].starts_with("name=") { continue }
+            k += 5
+            if k >= s.len() || !alpha(s.byte(k)) { continue }
+            while k < s.len() && (alpha(s.byte(k)) || s.byte(k) == 95 || s.byte(k) == 45) { k += 1 }
+        }
+        if !s[k..].starts_with("::") || k + 2 >= s.len() || is_space(s.byte(k + 2)) { continue }
+        while k < s.len() && !is_space(s.byte(k)) { k += 1 }
+        i = k
+        let (what, file) = match name { "set-output" => ("{name}={value}", "GITHUB_OUTPUT"), "save-state" => ("{name}={value}", "GITHUB_STATE"), "set-env" => ("{name}={value}", "GITHUB_ENV"), _ => ("{path}", "GITHUB_PATH") }
+        say(mut c, r, "workflow command ${q(name)} was deprecated. use `echo \"$what\" >> $$$file` instead: https://docs.github.com/en/actions/using-workflows/workflow-commands-for-github-actions")
+    }
+}
+
+/// What is known about a well-known action.
+pub fn known_action(spec: str) -> Option<Meta> {
+    let all = known_actions()
+    let at = all.find("\n$spec\t") ?? { return .None }
+    let rest = all[at + 1..].clone()
+    let row = rest[..(rest.find("\n") ?? rest.len())].clone()
+    let f = row.split("\t")
+    let m = Meta { name: spec.clone(), inputs: [], outputs: [], any_in: f[1].contains("i"), any_out: f[1].contains("o"), problems: [] }
+    for x in f[2].split("|") {
+        if x == "" { continue }
+        let cut = x.find("~") ?? x.len()
+        let head = x[..cut].clone()
+        let must = head.ends_with("!")
+        let name = if must { head[..head.len() - 1].clone() } else { head.clone() }
+        m.inputs.push(MetaInput { id: std.text.lower(name), name, required: must, old: cut < x.len(), why: if cut < x.len() { x[cut + 1..].clone() } else { "" } })
+    }
+    for x in f[3].split("|") { if x != "" { m.outputs.push(std.text.lower(x)) } }
+    .Some(m)
+}
+
+priv fn uses_rule(mut c: Check, s: Step, u: Text) {
+    let spec = u.v.clone()
+    if spec.starts_with("./") {
+        if c.world.errors.get_cloned(spec) is .Some(why) { let _ = c.world.errors.remove(spec); say(mut c, u, why); return }
+        if c.world.actions.get_cloned(spec) is .Some(m) {
+            if c.world.fresh.contains(spec) {
+                for x in m.problems { say(mut c, u, x) }
+                let left: Vec<str> = []
+                for f in c.world.fresh { if f != spec { left.push(f.clone()) } }
+                c.world.fresh = left
+            }
+            inputs_rule(mut c, s, u, m, "${q(m.name)} defined at ${q(spec)}")
+        }
+        return
+    }
+    if spec.starts_with("docker://") {
+        let uri = spec[9..].clone()
+        if uri.ends_with(":") && !uri[..uri.len() - 1].contains(":") { say(mut c, u, "tag of Docker action should not be empty: ${q(spec[..spec.len() - 1])}") }
+        return
+    }
+    let at = spec.find("@") ?? spec.len()
+    let path = spec[..at].clone()
+    let why = if at == spec.len() { "ref is missing" } else if !path.contains("/") { "owner is missing" } else {
+        let ps = path.split("/")
+        if ps[0] == "" || ps[1] == "" || at + 1 == spec.len() { "owner and repo and ref should not be empty" } else { "" }
+    }
+    if why != "" { say(mut c, u, "specifying action ${q(spec)} in invalid format because $why. available formats are \"{owner}/{repo}@{ref}\" or \"{owner}/{repo}/{path}@{ref}\""); return }
+    if known_action(spec) is .Some(m) { if !m.any_in { inputs_rule(mut c, s, u, m, q(spec)) } }
+    else if dead_actions().contains("\n$spec\n") { say(mut c, u, "the runner of ${q(spec)} action is too old to run on GitHub Actions. update the action's version to fix this issue") }
+}
+
+/// `s` on one line, without the full stop at its end.
+priv fn one_line(s: str) -> str {
+    let out: Vec<str> = []
+    for l in s.split("\n") { if l.trim() != "" { out.push(l.trim()) } }
+    let t = std.text.join(out, " ")
+    while t.ends_with(".") || t.ends_with(" ") { t = t[..t.len() - 1].clone() }
+    t
+}
+
+priv fn inputs_rule(mut c: Check, s: Step, u: Text, m: Meta, what: str) {
+    let (names, must): (Vec<str>, Vec<str>) = ([], [])
+    for i in m.inputs { names.push(i.name.clone()); if i.required { must.push(i.name.clone()) } }
+    for p in s.inputs {
+        let known = false
+        for i in m.inputs {
+            if i.id != p.id { continue }
+            known = true
+            if i.old && !i.required { let why = one_line(i.why); say(mut c, p.name, "avoid using deprecated input ${q(p.name.v)} in action $what${if why == "" { "" } else { ": $why" }}") }
+        }
+        if !known { say(mut c, p.name, "input ${q(p.name.v)} is not defined in action $what. available inputs are ${quoted(names)}") }
+    }
+    for i in m.inputs {
+        let given = !i.required
+        for p in s.inputs { if p.id == i.id { given = true } }
+        if !given { say(mut c, u, "missing input ${q(i.name)} which is required by action $what. all required inputs are ${quoted(must)}") }
+    }
+}
+
+priv fn is_remote_flow(u: str) -> bool {
+    let at = u.find("@") ?? { return false }
+    let path = u[..at].clone()
+    let ps = path.split("/")
+    !u.starts_with(".") && ps.len() >= 3 && ps[0] != "" && ps[1] != "" && ps[2] != "" && at + 1 < u.len()
+}
+
+priv fn defined(what: str, names: Vec<str>) -> str { if names.len() == 0 { "no $what is defined" } else if names.len() == 1 { "defined $what is ${q(names[0])}" } else { "defined ${what}s are ${quoted(names)}" } }
+
+priv fn call_rule(mut c: Check, x: Call) {
+    let u = x.uses.clone()
+    if u.v == "" || has_expr(u.v) { return }
+    if !is_local_flow(u.v) {
+        if !is_remote_flow(u.v) { say(mut c, u, "reusable workflow call ${q(u.v)} at \"uses\" is not following the format \"owner/repo/path/to/workflow.yml@ref\" nor \"./path/to/workflow.yml\". see https://docs.github.com/en/actions/learn-github-actions/reusing-workflows for more details") }
+        return
+    }
+    if c.world.errors.get_cloned(u.v) is .Some(why) { let _ = c.world.errors.remove(u.v); say(mut c, u, why); return }
+    let m = c.world.flows.get_cloned(u.v) ?? { return }
+    call_values(mut c, u, "input", x.inputs, m.inputs)
+    if !x.inherit { call_values(mut c, u, "secret", x.secrets, m.secrets) }
+}
+
+priv fn call_values(mut c: Check, u: Text, what: str, given: Vec<Pair>, known: Vec<FlowInput>) {
+    let names: Vec<str> = []
+    for k in known {
+        names.push(k.name.clone())
+        let has = !k.required
+        for g in given { if g.id == k.id { has = true } }
+        if !has { say(mut c, u, "$what ${q(k.name)} is required by ${q(u.v)} reusable workflow") }
+    }
+    for g in given {
+        let has = false
+        for k in known { if g.id == k.id { has = true } }
+        if !has { say(mut c, g.name, "$what ${q(g.name.v)} is not defined in ${q(u.v)} reusable workflow. ${defined(what, names)}") }
+    }
+}
+
+priv fn needs_rule(mut c: Check, jobs: Vec<Job>) {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..jobs.len() { index.insert(jobs[i].key.clone(), i) }
+    let (next, valid): (Vec<Vec<u64>>, bool) = ([], true)
+    for j in jobs {
+        let to: Vec<u64> = []
+        for n in j.needs {
+            let id = std.text.lower(n.v)
+            if id == "" { continue }
+            if index.get_cloned(id) is .Some(k) { if !to.contains(k) { to.push(k) } } else { valid = false; say(mut c, j.id, "job ${q(j.key)} needs job ${q(id)} which does not exist in this workflow") }
+        }
+        next.push(to)
+    }
+    if !valid { return }
+    let done: Vec<bool> = []
+    for _ in jobs { done.push(false) }
+    for i in 0..jobs.len() {
+        let path: Vec<u64> = []
+        let loop_found = cycle(next, i, mut path, mut done)
+        if loop_found.len() == 0 { continue }
+        let first: u64 = 0
+        for k in 0..loop_found.len() { if jobs[loop_found[k]].id.line < jobs[loop_found[first]].id.line { first = k } }
+        let names: Vec<str> = []
+        for k in 0..loop_found.len() + 1 { names.push(q(jobs[loop_found[(first + k) % loop_found.len()]].key)) }
+        say(mut c, jobs[loop_found[first]].id, "cyclic dependencies in \"needs\" job configurations are detected. detected cycle is ${std.text.join(names, " -> ")}")
+        return
+    }
+}
+
+/// The first cycle reached from `v`, or nothing.
+priv fn cycle(next: Vec<Vec<u64>>, v: u64, mut path: Vec<u64>, mut done: Vec<bool>) -> Vec<u64> {
+    for k in 0..path.len() { if path[k] == v { let out: Vec<u64> = []; for i in k..path.len() { out.push(path[i]) }; return out } }
+    if done[v] { return [] }
+    path.push(v)
+    for w in next[v] { let r = cycle(next, w, mut path, mut done); if r.len() > 0 { return r } }
+    let _ = path.pop() ?? v
+    done[v] = true
+    []
+}
+
+pub fn Raw.text(r: Raw) -> str {
+    match r.kind {
+        .Scalar => q(r.v),
+        .Seq => { let out: Vec<str> = []; for k in r.kids { out.push(k.text()) }; "[${std.text.join(out, ", ")}]" },
+        .Map => { let out: Vec<str> = []; for i in 0..r.keys.len() { out.push("${q(r.keys[i])}: ${r.kids[i].text()}") }; out.sort(); "{${std.text.join(out, ", ")}}" },
+    }
+}
+
+/// Whether `a` and `b` are the same, or with `loose`, whether `b` picks `a`: it may leave out keys and use `${{ }}`.
+priv fn same(a: Raw, b: Raw, loose: bool) -> bool {
+    if loose && b.kind == .Scalar && has_expr(b.v) { return true }
+    if loose && a.kind == .Scalar && has_expr(a.v) { return true }
+    if a.kind != b.kind { return false }
+    match a.kind {
+        .Scalar => a.v == b.v,
+        .Seq => {
+            if a.kids.len() != b.kids.len() { return false }
+            for i in 0..a.kids.len() { if !same(a.kids[i], b.kids[i], loose) { return false } }
+            true
+        },
+        .Map => {
+            if !loose && a.keys.len() != b.keys.len() { return false }
+            for i in 0..b.keys.len() {
+                let fits = false
+                for k in 0..a.keys.len() { if a.keys[k] == b.keys[i] { fits = same(a.kids[k], b.kids[i], loose) } }
+                if !fits { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn matrix_rule(mut c: Check, m: Matrix) {
+    for r in m.rows {
+        let seen: Vec<Raw> = []
+        for v in r.values {
+            let dup = false
+            for s in seen { if same(s, v, false) { dup = true; say_at(mut c, v.line, v.col, "duplicate value ${v.text()} is found in matrix ${q(r.name.v)}. the same value is at line:${s.line},col:${s.col}"); break } }
+            if !dup { seen.push(v.clone()) }
+        }
+    }
+    let ex = m.exclude ?? { return }
+    if ex.list.len() == 0 { return }
+    let more: Vec<Combo> = []
+    if m.include is .Some(i) {
+        if i.expr is .Some(_) { return }
+        for x in i.list { if x.expr is .Some(_) { return }; more.push(x.clone()) }
+    }
+    if m.rows.len() == 0 && more.len() == 0 { say_at(mut c, m.line, m.col, "\"exclude\" section exists but no matrix variation exists"); return }
+    let (names, open): (Vec<str>, Vec<str>) = ([], [])
+    let values: Vec<Vec<Raw>> = []
+    for r in m.rows { if r.expr is .Some(_) { open.push(r.id.clone()) } else if !r.listed { open.push(r.id.clone()) } else { names.push(r.id.clone()); values.push(r.values.clone()) } }
+    for x in more {
+        for a in x.assigns {
+            if open.contains(a.id) { continue }
+            let k: u64 = 0
+            while k < names.len() && names[k] != a.id { k += 1 }
+            if k == names.len() { names.push(a.id.clone()); values.push([]) }
+            let has = false
+            for v in values[k] { if same(v, a.value, false) { has = true } }
+            if !has { values[k].push(a.value.clone()) }
+        }
+    }
+    for x in ex.list {
+        for a in x.assigns {
+            if open.contains(a.id) { continue }
+            let k: u64 = 0
+            while k < names.len() && names[k] != a.id { k += 1 }
+            if k == names.len() { say(mut c, a.name, "${q(a.id)} in \"exclude\" section does not exist in matrix. available matrix configurations are ${quoted(names)}"); continue }
+            let (has, all): (bool, Vec<str>) = (false, [])
+            for v in values[k] { all.push(v.text()); if same(v, a.value, true) { has = true } }
+            if !has { say_at(mut c, a.value.line, a.value.col, "value ${a.value.text()} in \"exclude\" does not match in matrix ${q(a.id)} combinations. possible values are ${std.text.join(all, ", ")}") }
+        }
+    }
+}
+
+/// The systems a runner label stands for, as bits. None when the label is not one of GitHub's.
+priv fn systems(label: str) -> Option<u64> {
+    let all: Vec<str> = ["ubuntu-22.04", "ubuntu-24.04", "macos-14", "macos-14-large", "macos-14-xlarge", "macos-15", "macos-15-intel", "macos-15-large", "macos-15-xlarge", "macos-26", "macos-26-intel", "macos-26-large", "macos-26-xlarge", "windows-2022", "windows-2025", "windows-2025-vs2026", "windows-11-arm"]
+    if label == "linux" { return .Some(0b11) }
+    if label == "macos" { return .Some(0b1111111111100) }
+    if label == "windows" { return .Some(0b11110000000000000) }
+    let l = match label {
+        "ubuntu-slim" | "ubuntu-latest" | "ubuntu-latest-4-cores" | "ubuntu-latest-8-cores" | "ubuntu-latest-16-cores" | "ubuntu-24.04-arm" => "ubuntu-24.04",
+        "ubuntu-22.04-arm" => "ubuntu-22.04",
+        "macos-latest" => "macos-15", "macos-latest-large" => "macos-15-large", "macos-latest-xlarge" => "macos-15-xlarge",
+        "windows-latest" | "windows-latest-8-cores" => "windows-2022",
+        _ => label.clone(),
+    }
+    let bit: u64 = 1
+    for a in all { if a == l { return .Some(bit) }; bit *= 2 }
+    .None
+}
+
+/// Checks that the label is known. Returns its systems, or 0.
+priv fn known_label(mut c: Check, t: Text) -> u64 {
+    let l = std.text.lower(t.v)
+    if systems(l) is .Some(bits) { return bits }
+    if one_of(l, ["self-hosted", "x64", "arm", "arm64"]) { return 0 }
+    for k in c.world.config.labels { if matches(k, t.v) { return 0 } }
+    let all: Vec<str> = ["windows-latest", "windows-latest-8-cores", "windows-2025", "windows-2025-vs2026", "windows-2022", "windows-11-arm", "ubuntu-slim", "ubuntu-latest", "ubuntu-latest-4-cores", "ubuntu-latest-8-cores", "ubuntu-latest-16-cores", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04", "ubuntu-22.04-arm", "macos-latest", "macos-latest-xlarge", "macos-latest-large", "macos-26-intel", "macos-26-xlarge", "macos-26-large", "macos-26", "macos-15-intel", "macos-15-xlarge", "macos-15-large", "macos-15", "macos-14-xlarge", "macos-14-large", "macos-14", "self-hosted", "x64", "arm", "arm64", "linux", "macos", "windows"]
+    for k in c.world.config.labels { all.push(k.clone()) }
+    say(mut c, t, "label ${q(t.v)} is unknown. available labels are ${listed(all)}. if it is a custom label for self-hosted runner, set list of labels in actionlint.yaml config file")
+    0
+}
+
+/// The labels that `${{ matrix.name }}` can stand for.
+priv fn matrix_labels(t: Text, m: Option<Matrix>) -> Vec<Text> {
+    let out: Vec<Text> = []
+    let x = m ?? { return out }
+    if !is_expr(t.v) { return out }
+    let inner = t.v.trim()
+    let src = inner[3..].clone()
+    let e = try { parse_expr(src)? } catch { BadExpr { .. } => return out }
+    let top = e.parts[e.root]
+    if top.op != .Prop || e.parts[top.kids[0]].op != .Var || e.parts[top.kids[0]].text != "matrix" { return out }
+    let raws: Vec<Raw> = []
+    for r in x.rows { if r.id == top.text { for v in r.values { raws.push(v.clone()) } } }
+    if x.include is .Some(i) { for k in i.list { for a in k.assigns { if a.id == top.text { raws.push(a.value.clone()) } } } }
+    for v in raws { if v.kind == .Scalar && !has_expr(v.v) { out.push(Text { v: v.v.clone(), quoted: false, line: v.line, col: v.col }) } }
+    out
+}
+
+priv fn label_rule(mut c: Check, r: Runner, m: Option<Matrix>) {
+    let all: Vec<Text> = if r.expr is .Some(e) { [e.clone()] } else { r.labels.clone() }
+    let taken: Vec<(u64, Text)> = []
+    for t in all {
+        let many = has_expr(t.v)
+        let each: Vec<Text> = if many { matrix_labels(t, m) } else { [t.clone()] }
+        let fresh: Vec<(u64, Text)> = []
+        for l in each {
+            let bits = known_label(mut c, l)
+            if bits == 0 { continue }
+            let clash = false
+            for (b, o) in taken { if b & bits == 0 && !clash { clash = true; say(mut c, l, "label ${q(l.v)} conflicts with label ${q(o.v)} defined at line:${o.line},col:${o.col}. note: to run your job on each workers, use matrix") } }
+            if !clash { fresh.push((bits, l.clone())) }
+        }
+        for (b, l) in fresh { taken.push((b, l.clone())) }
+    }
+}

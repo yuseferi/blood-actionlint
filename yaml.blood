@@ -1,0 +1,613 @@
+/// Checks GitHub Actions workflow files.
+namespace actions
+
+@derive(Copy, Eq)
+pub enum Kind { Scalar, Map, Seq }
+
+/// A YAML value and where it starts. `kids` are the items of a list, or keys and values in turns.
+pub struct Node {
+    pub kind: Kind,
+    pub value: str,
+    pub quoted: bool,
+    /// `str`, `null`, `bool`, `int`, `float`, `map` or `seq`.
+    pub tag: str,
+    pub line: u64,
+    pub col: u64,
+    pub kids: Vec<u64>,
+    pub anchor: str,
+}
+
+/// The first document of a YAML file.
+pub struct Tree { pub nodes: Vec<Node>, pub root: Option<u64>, pub line: u64, pub col: u64 }
+
+pub struct BadYaml { pub why: str, pub line: u64, pub col: u64 }
+
+priv struct Anchor { name: str, node: u64, used: bool, done: bool }
+
+priv struct Reader { s: str, i: u64, line: u64, bol: u64, nodes: Vec<Node>, anchors: Vec<Anchor>, depth: u64, notes: Vec<BadYaml> }
+
+priv fn at(r: Reader, i: u64) -> u8 { if i < r.s.len() { r.s.byte(i) } else { 0 } }
+
+priv fn here(r: Reader) -> u8 { at(r, r.i) }
+
+priv fn is_eol(b: u8) -> bool { b == 10 || b == 13 || b == 0 }
+
+priv fn is_gap(b: u8) -> bool { b == 32 || b == 9 || is_eol(b) }
+
+/// The indentation of the reading position, in bytes.
+priv fn indent(r: Reader) -> i64 { r.i.to_i64() - r.bol.to_i64() }
+
+/// The column of byte `i` of the current line, from 1, in characters.
+priv fn column(r: Reader, i: u64) -> u64 {
+    let n: u64 = 1
+    for k in r.bol..i { let b = at(r, k); if b < 128 || b >= 192 { n += 1 } }
+    n
+}
+
+priv fn refuse(r: Reader, why: str) -> BadYaml { BadYaml { why: why.clone(), line: r.line, col: column(r, r.i) } }
+
+priv fn newline(mut r: Reader) {
+    if here(r) == 13 { r.i += 1 }
+    if here(r) == 10 { r.i += 1 }
+    r.line += 1
+    r.bol = r.i
+}
+
+/// Skips blanks, line ends and comments.
+priv fn skip(mut r: Reader) {
+    while r.i < r.s.len() {
+        let b = here(r)
+        if b == 32 || b == 9 { r.i += 1 }
+        else if b == 10 || b == 13 { newline(mut r) }
+        else if b == 35 && (r.i == r.bol || is_gap(at(r, r.i - 1))) { while !is_eol(here(r)) { r.i += 1 } }
+        else { break }
+    }
+}
+
+priv fn skip_blanks(mut r: Reader) { while here(r) == 32 || here(r) == 9 { r.i += 1 } }
+
+/// Whether the current line ends the document.
+priv fn at_marker(r: Reader) -> bool {
+    if r.i != r.bol || r.i + 3 > r.s.len() { return false }
+    let m = r.s[r.i..r.s.floor_char_boundary(r.i + 3)].clone()
+    (m == "---" || m == "...") && is_gap(at(r, r.i + 3))
+}
+
+priv fn add(mut r: Reader, kind: Kind, line: u64, col: u64) -> u64 {
+    r.nodes.push(Node { kind, value: "", quoted: false, tag: if kind == .Map { "map" } else { "seq" }, line, col, kids: [], anchor: "" })
+    r.nodes.len() - 1
+}
+
+priv fn scalar(mut r: Reader, value: str, quoted: bool, line: u64, col: u64) -> u64 {
+    let tag = if quoted { "str" } else { plain_tag(value) }
+    r.nodes.push(Node { kind: .Scalar, value: value.clone(), quoted, tag, line, col, kids: [], anchor: "" })
+    r.nodes.len() - 1
+}
+
+priv fn digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && ((s.byte(i) >= 48 && s.byte(i) <= 57) || s.byte(i) == 95) { i += 1 }
+    i
+}
+
+/// Whether `s` is written as a number, and whether it is a whole one.
+pub fn number_kind(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let i: u64 = if s.byte(0) == 45 || s.byte(0) == 43 { 1 } else { 0 }
+    if i >= n { return "" }
+    let low = std.text.lower(s)
+    if low == ".inf" || low == "-.inf" || low == "+.inf" || low == ".nan" { return "float" }
+    if low[i..].starts_with("0x") || low[i..].starts_with("0o") || low[i..].starts_with("0b") {
+        if i + 2 >= n { return "" }
+        for k in i + 2..n {
+            let b = low.byte(k)
+            let digit = b >= 48 && b <= 57
+            if !(digit || (low.byte(i + 1) == 120 && b >= 97 && b <= 102) || b == 95) { return "" }
+        }
+        return "int"
+    }
+    if s.byte(i) == 95 { return "" }
+    let whole = digits(s, i)
+    if whole == n { return "int" }
+    let k = whole
+    let any = whole > i
+    if s.byte(k) == 46 {
+        let f = digits(s, k + 1)
+        if f > k + 1 { any = true }
+        k = f
+    }
+    if !any { return "" }
+    if k < n && (s.byte(k) == 101 || s.byte(k) == 69) {
+        k += 1
+        if k < n && (s.byte(k) == 45 || s.byte(k) == 43) { k += 1 }
+        let e = digits(s, k)
+        if e == k { return "" }
+        k = e
+    }
+    if k == n { "float" } else { "" }
+}
+
+priv fn plain_tag(v: str) -> str {
+    if v == "" || v == "~" || v == "null" || v == "Null" || v == "NULL" { return "null" }
+    if v == "true" || v == "false" || v == "True" || v == "False" || v == "TRUE" || v == "FALSE" { return "bool" }
+    let n = number_kind(v)
+    if n == "" { "str" } else { n }
+}
+
+/// Reads the anchor and tag before a value.
+priv struct Props { anchor: str, tag: str, line: u64, col: u64, any: bool }
+
+priv fn props(mut r: Reader) -> Props {
+    let p = Props { anchor: "", tag: "", line: r.line, col: column(r, r.i), any: false }
+    while here(r) == 38 || here(r) == 33 {
+        let from = r.i
+        while !is_gap(here(r)) { r.i += 1 }
+        if at(r, from) == 38 { p.anchor = r.s[from + 1..r.i].clone() } else { p.tag = r.s[from..r.i].clone() }
+        p.any = true
+        skip_blanks(mut r)
+    }
+    p
+}
+
+priv fn open_anchor(mut r: Reader, name: str, node: u64) {
+    if name != "" {
+        r.nodes[node].anchor = name.clone()
+        r.anchors.push(Anchor { name: name.clone(), node, used: false, done: false })
+    }
+}
+
+priv fn close_anchor(mut r: Reader, node: u64) {
+    for i in 0..r.anchors.len() { if r.anchors[i].node == node { r.anchors[i].done = true } }
+}
+
+priv fn finish(mut r: Reader, node: u64, p: Props) -> u64 {
+    if p.any {
+        r.nodes[node].line = p.line
+        r.nodes[node].col = p.col
+        if p.tag == "!!str" || p.tag == "!" { r.nodes[node].tag = "str" }
+        for t in ["null", "bool", "int", "float"] { if p.tag == "!!$t" { r.nodes[node].tag = t.clone() } }
+    }
+    close_anchor(mut r, node)
+    node
+}
+
+priv fn alias(mut r: Reader) -> u64 fails { BadYaml } {
+    let (line, col) = (r.line, column(r, r.i))
+    let from = r.i + 1
+    while !is_gap(here(r)) && !(here(r) == 44 || here(r) == 93 || here(r) == 125) { r.i += 1 }
+    let name = r.s[from..r.i].clone()
+    let k = r.anchors.len()
+    while k > 0 {
+        k -= 1
+        if r.anchors[k].name == name {
+            r.anchors[k].used = true
+            if r.anchors[k].done { return r.anchors[k].node }
+            let n = r.anchors[k].node
+            let (al, ac) = (r.nodes[n].line, r.nodes[n].col)
+            r.notes.push(BadYaml { why: "recursive alias \"$name\" is found. anchor was declared at line:$al, column:$ac", line, col })
+            return scalar(mut r, "", true, line, col)
+        }
+    }
+    fail BadYaml { why: "unknown anchor '$name' referenced", line, col }
+}
+
+/// Whether the text from `i` is a key: something followed by `:` and a blank on the same line.
+priv fn is_key(r: Reader, from: u64) -> bool {
+    let i = from
+    let q = at(r, i)
+    if q == 34 || q == 39 {
+        i += 1
+        while at(r, i) != q {
+            if is_eol(at(r, i)) { return false }
+            if q == 34 && at(r, i) == 92 { i += 1 }
+            i += 1
+        }
+        i += 1
+        while at(r, i) == 32 || at(r, i) == 9 { i += 1 }
+        return at(r, i) == 58 && is_gap(at(r, i + 1))
+    }
+    while !is_eol(at(r, i)) {
+        if at(r, i) == 58 && is_gap(at(r, i + 1)) { return true }
+        if at(r, i) == 35 && i > from && is_gap(at(r, i - 1)) { return false }
+        i += 1
+    }
+    false
+}
+
+/// Joins the lines of a quoted or plain scalar: one break is a space, more are one less.
+priv fn fold_break(mut r: Reader, mut out: str) {
+    while out.ends_with(" ") || out.ends_with("\t") { out = out[..out.len() - 1].clone() }
+    fold_lines(mut r, mut out)
+}
+
+priv fn fold_lines(mut r: Reader, mut out: str) {
+    let breaks: u64 = 0
+    while here(r) == 10 || here(r) == 13 { newline(mut r); breaks += 1; skip_blanks(mut r) }
+    if breaks == 1 { out.push(" ") } else { for _ in 1..breaks { out.push("\n") } }
+}
+
+priv fn single(mut r: Reader) -> str fails { BadYaml } {
+    r.i += 1
+    let out = ""
+    let from = r.i
+    loop {
+        let b = here(r)
+        if r.i >= r.s.len() { fail refuse(r, "found unexpected end of stream while scanning a quoted scalar") }
+        if b == 39 {
+            out.push(r.s[from..r.i])
+            r.i += 1
+            if here(r) != 39 { break }
+            out.push("'")
+            r.i += 1
+            from = r.i
+        } else if b == 10 || b == 13 {
+            out.push(r.s[from..r.i])
+            fold_break(mut r, mut out)
+            from = r.i
+        } else { r.i += 1 }
+    }
+    out
+}
+
+priv fn double(mut r: Reader) -> str fails { BadYaml } {
+    r.i += 1
+    let out = ""
+    let from = r.i
+    loop {
+        let b = here(r)
+        if r.i >= r.s.len() { fail refuse(r, "found unexpected end of stream while scanning a quoted scalar") }
+        if b == 34 { out.push(r.s[from..r.i]); r.i += 1; break }
+        if b == 10 || b == 13 {
+            out.push(r.s[from..r.i])
+            fold_break(mut r, mut out)
+            from = r.i
+            continue
+        }
+        if b != 92 { r.i += 1; continue }
+        out.push(r.s[from..r.i])
+        r.i += 1
+        let e = here(r)
+        if e == 10 || e == 13 {
+            newline(mut r)
+            skip_blanks(mut r)
+            from = r.i
+            continue
+        }
+        let hex: u64 = if e == 120 { 2 } else if e == 117 { 4 } else if e == 85 { 8 } else { 0 }
+        r.i += 1
+        if hex > 0 {
+            let v: u64 = 0
+            for _ in 0..hex {
+                let d = here(r)
+                let n: u64 = if d >= 48 && d <= 57 { (d - 48).to_u64() } else if d >= 97 && d <= 102 { (d - 87).to_u64() } else if d >= 65 && d <= 70 { (d - 55).to_u64() } else { fail refuse(r, "did not find expected hexdecimal number") }
+                v = v * 16 + n
+                r.i += 1
+            }
+            push_char(mut out, v)
+        } else {
+            let t = match e {
+                110 => "\n", 116 => "\t", 9 => "\t", 114 => "\r", 34 => "\"", 92 => "\\", 47 => "/", 32 => " ",
+                48 => "\u{0}", 97 => "\u{7}", 98 => "\u{8}", 118 => "\u{b}", 102 => "\u{c}", 101 => "\u{1b}",
+                78 => "\u{85}", 95 => "\u{a0}", 76 => "\u{2028}", 80 => "\u{2029}",
+                _ => fail refuse(r, "found unknown escape character"),
+            }
+            out.push(t)
+        }
+        from = r.i
+    }
+    out
+}
+
+/// Adds the character with code `v`.
+priv fn push_char(mut out: str, v: u64) {
+    let b = std.bytes.Bytes.new()
+    if v < 0x80 { b.push_byte(v.to_u8()) }
+    else if v < 0x800 { b.push_byte((0xC0 + v / 64).to_u8()); b.push_byte((0x80 + v % 64).to_u8()) }
+    else if v < 0x10000 { b.push_byte((0xE0 + v / 4096).to_u8()); b.push_byte((0x80 + v / 64 % 64).to_u8()); b.push_byte((0x80 + v % 64).to_u8()) }
+    else if v < 0x110000 { b.push_byte((0xF0 + v / 262144).to_u8()); b.push_byte((0x80 + v / 4096 % 64).to_u8()); b.push_byte((0x80 + v / 64 % 64).to_u8()); b.push_byte((0x80 + v % 64).to_u8()) }
+    out.push(std.text.from_utf8_lossy(b.view_of()))
+}
+
+/// A plain scalar. Later lines belong to it while they are indented more than `parent`.
+priv fn plain(mut r: Reader, parent: i64, flow: bool) -> str fails { BadYaml } {
+    let out = ""
+    loop {
+        let from = r.i
+        while !is_eol(here(r)) {
+            let b = here(r)
+            let next = at(r, r.i + 1)
+            if b == 58 && (is_gap(next) || (flow && (next == 44 || next == 91 || next == 93 || next == 123 || next == 125))) { break }
+            if b == 35 && r.i > from && is_gap(at(r, r.i - 1)) { break }
+            if flow && (b == 44 || b == 91 || b == 93 || b == 123 || b == 125) { break }
+            r.i += 1
+        }
+        out.push(r.s[from..r.i].trim())
+        if !is_eol(here(r)) || r.i >= r.s.len() { break }
+        // Look ahead: the next line with text decides whether the scalar goes on.
+        let (i, line, bol) = (r.i, r.line, r.bol)
+        let breaks: u64 = 0
+        while here(r) == 10 || here(r) == 13 { newline(mut r); breaks += 1; skip_blanks(mut r) }
+        let ends = r.i >= r.s.len() || here(r) == 35 || at_marker(r) || (!flow && indent(r) <= parent)
+            || (flow && (here(r) == 44 || here(r) == 93 || here(r) == 125 || here(r) == 58))
+        if ends { r.i = i; r.line = line; r.bol = bol; break }
+        if !flow && is_key(r, r.i) {
+            while !(here(r) == 58 && is_gap(at(r, r.i + 1))) { r.i += 1 }
+            fail refuse(r, "mapping values are not allowed in this context")
+        }
+        if breaks == 1 { out.push(" ") } else { for _ in 1..breaks { out.push("\n") } }
+    }
+    out
+}
+
+/// A `|` or `>` scalar.
+priv fn block(mut r: Reader, parent: i64) -> str fails { BadYaml } {
+    let folded = here(r) == 62
+    r.i += 1
+    let keep = ""
+    let depth: i64 = -1
+    while !is_gap(here(r)) {
+        let b = here(r)
+        if b == 43 || b == 45 { keep = if b == 43 { "+" } else { "-" } }
+        else if b >= 49 && b <= 57 { depth = std.num.max(parent, 0) + (b - 48).to_i64() }
+        else { fail refuse(r, "did not find expected comment or line break while scanning a block scalar") }
+        r.i += 1
+    }
+    skip_blanks(mut r)
+    if here(r) == 35 { while !is_eol(here(r)) { r.i += 1 } }
+    if !is_eol(here(r)) { fail refuse(r, "did not find expected comment or line break while scanning a block scalar") }
+    if r.i < r.s.len() { newline(mut r) }
+    let lines: Vec<str> = []
+    let cut = false
+    while r.i < r.s.len() {
+        let from = r.i
+        while here(r) == 32 && (depth < 0 || indent(r) < depth) { r.i += 1 }
+        if is_eol(here(r)) && r.i < r.s.len() { lines.push(""); newline(mut r); continue }
+        if r.i >= r.s.len() { break }
+        if depth < 0 {
+            if indent(r) <= parent { r.i = from; break }
+            depth = indent(r)
+        }
+        if indent(r) < depth || at_marker(r) { r.i = from; break }
+        let text = r.i
+        while !is_eol(here(r)) { r.i += 1 }
+        lines.push(r.s[text..r.i].clone())
+        if r.i < r.s.len() { newline(mut r) } else { cut = true; break }
+    }
+    let end = lines.len()
+    while end > 0 && lines[end - 1] == "" { end -= 1 }
+    let out = ""
+    if folded {
+        let k: u64 = 0
+        while k < end {
+            let more = lines[k].starts_with(" ") || lines[k].starts_with("\t")
+            out.push(lines[k])
+            let gap: u64 = 0
+            let j = k + 1
+            while j < end && lines[j] == "" { gap += 1; j += 1 }
+            if j >= end { break }
+            let next_more = lines[j].starts_with(" ") || lines[j].starts_with("\t")
+            if lines[k] == "" || more || next_more { out.push("\n"); for _ in 0..gap { out.push("\n") } }
+            else if gap == 0 { out.push(" ") } else { for _ in 0..gap { out.push("\n") } }
+            k = j
+        }
+    } else {
+        for k in 0..end { if k > 0 { out.push("\n") }; out.push(lines[k]) }
+    }
+    if keep == "+" { for _ in std.num.max(end, 1) - 1..lines.len() { out.push("\n") } }
+    else if keep == "" && end > 0 && !(cut && end == lines.len()) { out.push("\n") }
+    out
+}
+
+/// A value inside `[...]` or `{...}`.
+priv fn flow(mut r: Reader) -> u64 fails { BadYaml } {
+    r.depth += 1
+    if r.depth > 200 { fail refuse(r, "exceeded max depth") }
+    let p = props(mut r)
+    let (line, col) = (r.line, column(r, r.i))
+    let b = here(r)
+    let node = if b == 91 || b == 123 {
+        let close: u8 = if b == 91 { 93 } else { 125 }
+        let me = add(mut r, if b == 91 { .Seq } else { .Map }, line, col)
+        open_anchor(mut r, p.anchor, me)
+        r.i += 1
+        loop {
+            skip(mut r)
+            if here(r) == close { r.i += 1; break }
+            if r.i >= r.s.len() { fail refuse(r, if b == 91 { "did not find expected ',' or ']'" } else { "did not find expected ',' or '}'" }) }
+            let from = r.line
+            let item = flow(mut r)?
+            skip(mut r)
+            if here(r) == 58 {
+                // A key ends on the line it starts on.
+                if r.line != from { fail refuse(r, "could not find expected ':'") }
+                r.i += 1
+                let (vl, vc) = (r.line, column(r, r.i))
+                skip(mut r)
+                let v = if here(r) == 44 || here(r) == close { scalar(mut r, "", false, vl, vc) } else { flow(mut r)? }
+                if b == 91 {
+                    let pair = add(mut r, .Map, r.nodes[item].line, r.nodes[item].col)
+                    r.nodes[pair].kids.push(item)
+                    r.nodes[pair].kids.push(v)
+                    r.nodes[me].kids.push(pair)
+                } else { r.nodes[me].kids.push(item); r.nodes[me].kids.push(v) }
+                skip(mut r)
+            } else {
+                r.nodes[me].kids.push(item)
+                if b == 123 { let v = scalar(mut r, "", false, r.line, column(r, r.i)); r.nodes[me].kids.push(v) }
+            }
+            if here(r) == 44 { r.i += 1 }
+            else if here(r) != close { fail refuse(r, if b == 91 { "did not find expected ',' or ']'" } else { "did not find expected ',' or '}'" }) }
+        }
+        me
+    } else if b == 42 { r.depth -= 1; return alias(mut r)? }
+    else if b == 34 { let v = double(mut r)?; scalar(mut r, v, true, line, col) }
+    else if b == 39 { let v = single(mut r)?; scalar(mut r, v, true, line, col) }
+    else if b == 44 || b == 93 || b == 125 { scalar(mut r, "", false, line, col) }
+    else {
+        check_start(r)?
+        let v = plain(mut r, -1, true)?
+        scalar(mut r, v, false, line, col)
+    }
+    if r.nodes[node].kind == .Scalar { open_anchor(mut r, p.anchor, node) }
+    r.depth -= 1
+    finish(mut r, node, p)
+}
+
+/// Refuses characters that cannot begin a plain scalar.
+priv fn check_start(r: Reader) fails { BadYaml } {
+    let b = here(r)
+    if b == 64 || b == 96 || b == 37 { fail refuse(r, "found character that cannot start any token") }
+    if b == 9 { fail refuse(r, "found character that cannot start any token") }
+    if b == 93 || b == 125 || b == 44 { fail refuse(r, "did not find expected node content") }
+}
+
+/// The value that starts here. `parent` is the indentation of what holds it; `inline` is set after `key:`,
+/// where a list or a mapping cannot begin.
+priv fn value(mut r: Reader, parent: i64, inline: bool) -> u64 fails { BadYaml } {
+    r.depth += 1
+    if r.depth > 200 { fail refuse(r, "exceeded max depth") }
+    // `&a key: v` puts the anchor on the key, `&a` alone on a line on what follows.
+    let start = r.i
+    let p = props(mut r)
+    if p.any && is_eol_or_comment(r) {
+        let (el, ec) = (r.line, column(r, r.i))
+        let (i, line, bol) = (r.i, r.line, r.bol)
+        skip(mut r)
+        let list = here(r) == 45 && is_gap(at(r, r.i + 1))
+        if r.i >= r.s.len() || at_marker(r) || indent(r) < parent || (indent(r) == parent && !list) {
+            r.i = i; r.line = line; r.bol = bol
+            let empty = scalar(mut r, "", false, el, ec)
+            open_anchor(mut r, p.anchor, empty)
+            r.depth -= 1
+            return finish(mut r, empty, p)
+        }
+        let node = content(mut r, parent, false, p.anchor)?
+        r.depth -= 1
+        return finish(mut r, node, p)
+    }
+    if p.any && !inline && is_key(r, r.i) {
+        r.i = start
+        let node = mapping(mut r, "")?
+        r.depth -= 1
+        return node
+    }
+    let node = content(mut r, parent, inline, p.anchor)?
+    r.depth -= 1
+    if at_alias(r, node, start) { return node }
+    finish(mut r, node, p)
+}
+
+priv fn at_alias(r: Reader, node: u64, start: u64) -> bool { at(r, start) == 42 && node < r.nodes.len() }
+
+priv fn is_eol_or_comment(r: Reader) -> bool { is_eol(here(r)) || here(r) == 35 }
+
+priv fn content(mut r: Reader, parent: i64, inline: bool, anchor: str) -> u64 fails { BadYaml } {
+    let (line, col) = (r.line, column(r, r.i))
+    let b = here(r)
+    if b == 45 && is_gap(at(r, r.i + 1)) {
+        if inline { fail refuse(r, "block sequence entries are not allowed in this context") }
+        return sequence(mut r, anchor)?
+    }
+    if b == 63 && is_gap(at(r, r.i + 1)) { fail refuse(r, "complex mapping keys are not supported") }
+    if b != 91 && b != 123 && is_key(r, r.i) {
+        if inline {
+            while !(here(r) == 58 && is_gap(at(r, r.i + 1))) { r.i += 1 }
+            fail refuse(r, "mapping values are not allowed in this context")
+        }
+        return mapping(mut r, anchor)?
+    }
+    if b == 42 { let node = alias(mut r)?; ended(mut r)?; return node }
+    if b == 91 || b == 123 {
+        let node = flow(mut r)?
+        open_anchor(mut r, anchor, node)
+        ended(mut r)?
+        return node
+    }
+    let node = if b == 124 || b == 62 { let v = block(mut r, parent)?; let n = scalar(mut r, v, false, line, col); r.nodes[n].tag = "str"; n }
+        else if b == 34 { let v = double(mut r)?; ended(mut r)?; scalar(mut r, v, true, line, col) }
+        else if b == 39 { let v = single(mut r)?; ended(mut r)?; scalar(mut r, v, true, line, col) }
+        else { check_start(r)?; let v = plain(mut r, parent, false)?; scalar(mut r, v, false, line, col) }
+    open_anchor(mut r, anchor, node)
+    node
+}
+
+/// Refuses text after a value on the same line.
+priv fn ended(mut r: Reader) fails { BadYaml } {
+    skip_blanks(mut r)
+    if !is_eol_or_comment(r) { fail refuse(r, "did not find expected key") }
+}
+
+priv fn sequence(mut r: Reader, anchor: str) -> u64 fails { BadYaml } {
+    let me = add(mut r, .Seq, r.line, column(r, r.i))
+    open_anchor(mut r, anchor, me)
+    let mine = indent(r)
+    loop {
+        r.i += 1
+        let (el, ec) = (r.line, column(r, r.i))
+        skip_blanks(mut r)
+        if is_eol_or_comment(r) { skip(mut r) }
+        let item = if r.i >= r.s.len() || at_marker(r) || (r.line != el && indent(r) <= mine) { scalar(mut r, "", false, el, ec) } else { value(mut r, mine, false)? }
+        r.nodes[me].kids.push(item)
+        skip(mut r)
+        if r.i >= r.s.len() || at_marker(r) || indent(r) < mine { break }
+        if indent(r) > mine { fail refuse(r, "did not find expected '-' indicator") }
+        if !(here(r) == 45 && is_gap(at(r, r.i + 1))) { break }
+    }
+    me
+}
+
+priv fn mapping(mut r: Reader, anchor: str) -> u64 fails { BadYaml } {
+    let me = add(mut r, .Map, r.line, column(r, r.i))
+    open_anchor(mut r, anchor, me)
+    let mine = indent(r)
+    loop {
+        if here(r) == 9 { fail refuse(r, "found character that cannot start any token") }
+        if !is_key(r, r.i) { fail refuse(r, if r.nodes[me].kids.len() == 0 { "did not find expected key" } else { "could not find expected ':'" }) }
+        let p = props(mut r)
+        let (line, col) = (r.line, column(r, r.i))
+        let b = here(r)
+        let key = if b == 42 { alias(mut r)? }
+            else if b == 34 { let v = double(mut r)?; scalar(mut r, v, true, line, col) }
+            else if b == 39 { let v = single(mut r)?; scalar(mut r, v, true, line, col) }
+            else { check_start(r)?; let v = plain(mut r, mine, false)?; scalar(mut r, v, false, line, col) }
+        if p.any { open_anchor(mut r, p.anchor, key); let _ = finish(mut r, key, p) }
+        skip_blanks(mut r)
+        if here(r) != 58 { fail refuse(r, "could not find expected ':'") }
+        r.i += 1
+        let (el, ec) = (r.line, column(r, r.i))
+        skip_blanks(mut r)
+        let inline = !is_eol_or_comment(r)
+        if !inline { skip(mut r) }
+        let list = here(r) == 45 && is_gap(at(r, r.i + 1))
+        let none = r.i >= r.s.len() || (!inline && (at_marker(r) || indent(r) < mine || (indent(r) == mine && !list)))
+        let v = if none { scalar(mut r, "", false, el, ec) } else { value(mut r, mine, inline)? }
+        r.nodes[me].kids.push(key)
+        r.nodes[me].kids.push(v)
+        skip(mut r)
+        if r.i >= r.s.len() || at_marker(r) || indent(r) < mine { break }
+        if indent(r) > mine { fail refuse(r, "did not find expected key") }
+    }
+    me
+}
+
+pub struct Read { pub tree: Tree, pub notes: Vec<BadYaml> }
+
+/// Reads the first document of `src`. `notes` are problems with anchors, which do not stop the reading.
+pub fn read(src: str) -> Read fails { BadYaml } {
+    let r = Reader { s: src.clone(), i: 0, line: 1, bol: 0, nodes: [], anchors: [], depth: 0, notes: [] }
+    if src.starts_with("\u{feff}") { r.i = 3; r.bol = 3 }
+    skip(mut r)
+    while here(r) == 37 && r.i == r.bol { while !is_eol(here(r)) { r.i += 1 }; skip(mut r) }
+    let (line, col) = (r.line, column(r, r.i))
+    if at_marker(r) && here(r) == 45 { r.i += 3; skip(mut r) }
+    if r.i >= r.s.len() || at_marker(r) { return Read { tree: Tree { nodes: [], root: .None, line: 1, col: 1 }, notes: [] } }
+    let root = value(mut r, -1, false)?
+    skip(mut r)
+    if r.i < r.s.len() && !at_marker(r) { fail refuse(r, "did not find expected <document start>") }
+    let notes: Vec<BadYaml> = []
+    for n in r.notes { notes.push(n.clone()) }
+    for a in r.anchors { if !a.used { notes.push(BadYaml { why: "anchor \"${a.name}\" is defined but not used", line: r.nodes[a.node].line, col: r.nodes[a.node].col }) } }
+    let nodes = std.mem.take(mut r.nodes)
+    Read { tree: Tree { nodes, root: .Some(root), line, col }, notes }
+}

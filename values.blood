@@ -1,0 +1,339 @@
+namespace actions
+
+/// The type of one `${{ }}` in a text, and where it is.
+priv struct Typed { ty: Ty, line: u64, col: u64 }
+
+/// Checks every `${{ }}` in `t`. Returns their types, or nothing when one is wrong.
+priv fn exprs(mut c: Check, t: Text, place: str, script: bool) -> Option<Vec<Typed>> {
+    let out: Vec<Typed> = []
+    let at: u64 = 0
+    loop {
+        let rest = t.v[at..].clone()
+        let i = rest.find("$${{") ?? break
+        at += i + 3
+        let col = t.col + at + (if t.quoted { 1 } else { 0 })
+        let src = rest[i + 3..].clone()
+        let e = try { parse_expr(src)? } catch { BadExpr { why, line, col: k } => { say_at(mut c, t.line + line - 1, col + k - 1, why); return .None } }
+        let ty = checked(mut c, e, t.line, col, place, script) ?? { return .None }
+        out.push(Typed { ty, line: t.line, col: col - 3 })
+        at += e.end
+    }
+    .Some(out)
+}
+
+priv fn checked(mut c: Check, e: Expr, line: u64, col: u64, place: str, script: bool) -> Option<Ty> {
+    let r = check_expr(e, c.ctx, place, c.world.config.vars, script)
+    for b in r.errs { say_at(mut c, line + b.line - 1, col + b.col - 1, b.why) }
+    if r.errs.len() > 0 { .None } else { .Some(r.ty.clone()) }
+}
+
+/// Checks a text whose expressions are written out in it.
+priv fn value_of(mut c: Check, t: Option<Text>, place: str) -> Vec<Typed> { template(mut c, t, place, false) }
+
+priv fn template(mut c: Check, t: Option<Text>, place: str, script: bool) -> Vec<Typed> {
+    let x = t ?? { return [] }
+    let ts = exprs(mut c, x, place, script) ?? { return [] }
+    for y in ts { if y.ty is .Null || is_object(y.ty) || is_list(y.ty) { say_at(mut c, y.line, y.col, "object, array, and null values should not be evaluated in template with $${{ }} but evaluating the value of type ${y.ty.text()}") } }
+    ts
+}
+
+priv fn values_of(mut c: Check, ts: Vec<Text>, place: str) { for t in ts { let _ = value_of(mut c, .Some(t.clone()), place) } }
+
+priv fn single_expr(mut c: Check, t: Option<Text>, what: str, place: str) -> Option<Ty> {
+    let x = t ?? { return .None }
+    let ts = exprs(mut c, x, place, false) ?? { return .None }
+    if ts.len() != 1 { say(mut c, x, "one $${{ }} expression should be included in ${q(what)} value but got ${ts.len()} expressions"); return .None }
+    .Some(ts[0].ty.clone())
+}
+
+/// Checks an expression that must be an `object`, `array` or `number`.
+priv fn typed_expr(mut c: Check, t: Option<Text>, what: str, want: str, place: str) -> Option<Ty> {
+    let ty = single_expr(mut c, t, what, place) ?? { return .None }
+    let fits = ty is .Any || match want { "object" => is_object(ty), "array" => is_list(ty), _ => ty is .Num }
+    if fits { return .Some(ty) }
+    if t is .Some(x) { say(mut c, x, "type of expression at ${q(what)} must be $want but found type ${ty.text()}") }
+    .None
+}
+
+priv fn bool_expr(mut c: Check, t: Option<Text>, place: str) {
+    let ty = single_expr(mut c, t, "bool value", place) ?? { return }
+    if ty is .Bool | .Any { return }
+    if t is .Some(x) { say(mut c, x, "type of expression must be bool but found type ${ty.text()}") }
+}
+
+priv fn cond_expr(mut c: Check, t: Option<Text>, place: str) {
+    let x = t ?? { return }
+    if has_expr(x.v) { let _ = value_of(mut c, t, place); return }
+    let e = try { parse_expr("${x.v}}}")? } catch { BadExpr { why, line, col } => { say_at(mut c, x.line + line - 1, x.col + col - 1, why); return } }
+    let _ = checked(mut c, e, x.line, x.col, place, false)
+}
+
+priv fn env_values(mut c: Check, e: Option<Vars>, place: str) {
+    let x = e ?? { return }
+    for v in x.list { values_of(mut c, [v.name.clone(), v.value.clone()], place) }
+    let _ = typed_expr(mut c, x.expr, "env", "object", place)
+}
+
+priv fn defaults_values(mut c: Check, d: Option<Defaults>, place: str) {
+    let x = d ?? { return }
+    let _ = value_of(mut c, x.shell, place)
+    let _ = value_of(mut c, x.dir, place)
+}
+
+priv fn lock_values(mut c: Check, l: Option<Lock>, place: str) {
+    let x = l ?? { return }
+    let _ = value_of(mut c, x.group, place)
+    bool_expr(mut c, x.cancel, place)
+}
+
+priv fn input_type(name: str) -> Ty { match name { "string" | "choice" | "environment" => .Str, "boolean" => .Bool, "number" => .Num, _ => .Any } }
+
+priv fn flow_values(mut c: Check, w: Workflow) {
+    let _ = value_of(mut c, w.name, "")
+    let (call, dispatch): (Ty, Ty) = (empty_object(), empty_object())
+    for e in w.events ?? [] {
+        values_of(mut c, e.types, "")
+        for f in e.filters { values_of(mut c, f.values, "") }
+        values_of(mut c, e.workflows, "")
+        values_of(mut c, e.crons, "")
+        values_of(mut c, e.zones, "")
+        values_of(mut c, e.versions, "")
+        for i in e.inputs {
+            let _ = value_of(mut c, i.description, "")
+            if e.name.v != "workflow_call" {
+                let _ = value_of(mut c, i.default, "")
+                bool_expr(mut c, i.required_expr, "")
+                values_of(mut c, i.options, "")
+                let next = dispatch.with(i.id, input_type(i.ty))
+                dispatch = next
+                continue
+            }
+            let ts = value_of(mut c, i.default, "on.workflow_call.inputs.<inputs_id>.default")
+            if i.default is .Some(d) {
+                if ts.len() == 1 && is_expr(d.v) {
+                    if i.ty == "boolean" && !(ts[0].ty is .Bool | .Any) { say(mut c, d, "type of input ${q(i.name.v)} must be bool but found type ${ts[0].ty.text()}") }
+                    if i.ty == "number" && !(ts[0].ty is .Num | .Any) { say(mut c, d, "type of input ${q(i.name.v)} must be number but found type ${ts[0].ty.text()}") }
+                }
+            }
+            let next = call.with(i.id, input_type(i.ty))
+            call = next
+            c.ctx.insert("inputs", call.clone())
+        }
+        if e.name.v == "workflow_dispatch" {
+            let names: Vec<str> = []
+            for i in e.inputs { names.push(i.id.clone()) }
+            if c.ctx.get_cloned("github") is .Some(g) { c.ctx.insert("github", g.with("event", open_object().with("inputs", record(names, .Str)))) }
+        }
+        c.ctx.insert("inputs", merge(call, dispatch))
+        if e.secrets is .Some(all) {
+            let names: Vec<str> = ["github_token", "actions_step_debug", "actions_runner_debug"]
+            for s in all { names.push(s.id.clone()); let _ = value_of(mut c, s.description, "") }
+            c.ctx.insert("secrets", record(names, .Str))
+        }
+        for o in e.outputs { let _ = value_of(mut c, o.description, "") }
+    }
+    let _ = value_of(mut c, w.run_name, "run-name")
+    env_values(mut c, w.env, "env")
+    defaults_values(mut c, w.defaults, "")
+    lock_values(mut c, w.lock, "concurrency")
+}
+
+priv fn call_output_values(mut c: Check, w: Workflow, jobs: Vec<Job>) {
+    for e in w.events ?? [] {
+        if e.name.v != "workflow_call" || e.outputs.len() == 0 || jobs.len() == 0 { continue }
+        let all = empty_object()
+        for j in jobs {
+            let o = if j.call is .Some(_) { open_object() } else { record(ids(j.outputs), .Str) }
+            let next = all.with(j.key, empty_object().with("outputs", o))
+            all = next
+        }
+        c.ctx.insert("jobs", all)
+        for o in e.outputs { let _ = value_of(mut c, o.value, "on.workflow_call.outputs.<output_id>.value") }
+    }
+}
+
+priv fn ids(ps: Vec<Pair>) -> Vec<str> { let out: Vec<str> = []; for p in ps { out.push(p.id.clone()) }; out }
+
+priv fn needs_type(c: Check, j: Job, jobs: Vec<Job>) -> Ty {
+    let t = empty_object()
+    for n in j.needs {
+        let id = std.text.lower(n.v)
+        if id == j.id.v { continue }
+        for d in jobs {
+            if d.key != id { continue }
+            let o = if d.call is .Some(x) {
+                if c.world.flows.get_cloned(x.uses.v) is .Some(m) { record(m.outputs, .Str) } else { map_of(.Str) }
+            } else { record(ids(d.outputs), .Str) }
+            let next = t.with(id, empty_object().with("outputs", o).with("result", .Str))
+            t = next
+        }
+    }
+    t
+}
+
+priv const STRATEGY: str = "jobs.<job_id>.strategy"
+
+priv fn raw_type(mut c: Check, r: Raw) -> Ty {
+    match r.kind {
+        .Map => {
+            let t = empty_object()
+            for i in 0..r.keys.len() { let x = raw_type(mut c, r.kids[i]); let next = t.with(r.keys[i], x); t = next }
+            t
+        },
+        .Seq => {
+            if r.kids.len() == 0 { return list_of(.Any) }
+            let t = raw_type(mut c, r.kids[0])
+            for i in 1..r.kids.len() { let next = merge(t, raw_type(mut c, r.kids[i])); t = next }
+            list_of(t)
+        },
+        .Scalar => {
+            let ts = exprs(mut c, Text { v: r.v.clone(), quoted: false, line: r.line, col: r.col }, STRATEGY, false)
+            if is_expr(r.v) { let x = ts ?? { return .Any }; return if x.len() == 1 { x[0].ty.clone() } else { .Any } }
+            let s = r.v.trim()
+            if s == "true" || s == "false" { .Bool } else if s == "null" { .Null } else if is_number(s) { .Num } else { .Str }
+        },
+    }
+}
+
+priv fn matrix_type(mut c: Check, m: Matrix) -> Ty {
+    if m.scalar {
+        let t = typed_expr(mut c, m.expr, "matrix", "object", STRATEGY) ?? { return open_object() }
+        if !is_object(t) { return open_object() }
+        let out = t.without("include").without("exclude")
+        if t.prop("include") is .Some(inc) {
+            match item_of(inc) {
+                .Obj { names, tys, .. } => for i in 0..names.len() { let next = out.with(names[i], match out.prop(names[i]) { .Some(o) => merge(o, tys[i]), .None => tys[i].clone() }); out = next },
+                _ => {},
+            }
+        }
+        return out
+    }
+    if m.exclude is .Some(x) {
+        if x.expr is .Some(e) {
+            if typed_expr(mut c, x.expr, "exclude", "array", STRATEGY) is .Some(t) { if is_list(t) { let i = item_of(t); if !(is_object(i) || i is .Any) { say(mut c, e, "type of expression at \"exclude\" must be object but found type ${i.text()}") } } }
+        }
+        for k in x.list {
+            let _ = typed_expr(mut c, k.expr, "exclude", "object", STRATEGY)
+            for a in k.assigns { let _ = raw_type(mut c, a.value) }
+        }
+    }
+    let out = empty_object()
+    for r in m.rows {
+        let t: Ty = .Any
+        if r.expr is .Some(_) { if typed_expr(mut c, r.expr, "matrix row", "array", STRATEGY) is .Some(l) { t = item_of(l) } }
+        else { for i in 0..r.values.len() { let x = raw_type(mut c, r.values[i]); let next = if i == 0 { x.clone() } else { merge(t, x) }; t = next } }
+        let next = out.with(r.id, t)
+        out = next
+    }
+    let inc = m.include ?? { return out }
+    if inc.expr is .Some(_) {
+        if single_expr(mut c, inc.expr, "include", STRATEGY) is .Some(t) { if is_list(t) { let x = merge(out, item_of(t)); if is_object(x) { return x } } }
+        return open_object()
+    }
+    for k in inc.list {
+        if k.expr is .Some(_) {
+            if single_expr(mut c, k.expr, "matrix combination at element of include section", STRATEGY) is .Some(t) { let x = merge(out, t); out = if is_object(x) { x.clone() } else { merge(out, open_object()) } }
+            continue
+        }
+        for a in k.assigns {
+            let x = raw_type(mut c, a.value)
+            let next = out.with(a.id, match out.prop(a.id) { .Some(o) => merge(o, x), .None => x.clone() })
+            out = next
+        }
+    }
+    out
+}
+
+priv fn container_values(mut c: Check, x: Container, place: str, inner: str) {
+    let _ = value_of(mut c, x.image, place)
+    if x.creds is .Some(k) {
+        if k.expr is .Some(_) { let _ = typed_expr(mut c, k.expr, "credentials", "object", "$inner.credentials") }
+        let _ = value_of(mut c, k.user, "$inner.credentials")
+        let _ = value_of(mut c, k.password, "$inner.credentials")
+    }
+    env_values(mut c, x.env, "$inner.env.<env_id>")
+    values_of(mut c, x.rest, place)
+}
+
+priv fn job_values(mut c: Check, j: Job, jobs: Vec<Job>) {
+    let needs = needs_type(c, j, jobs)
+    c.ctx.insert("needs", needs)
+    c.ctx.insert("steps", empty_object())
+    if j.matrix is .Some(m) { let t = matrix_type(mut c, m); c.ctx.insert("matrix", t) }
+    let _ = value_of(mut c, j.name, "jobs.<job_id>.name")
+    values_of(mut c, j.needs, "")
+    if j.runs_on is .Some(r) {
+        if r.expr is .Some(e) {
+            if single_expr(mut c, r.expr, "runner label at \"runs-on\" section", "jobs.<job_id>.runs-on") is .Some(t) {
+                if !(t is .Str | .Any || is_list(t)) { say(mut c, e, "type of expression at \"runs-on\" must be string or array but found type ${q(t.text())}") }
+            }
+        }
+        values_of(mut c, r.labels, "jobs.<job_id>.runs-on")
+        let _ = value_of(mut c, r.group, "jobs.<job_id>.runs-on")
+    }
+    lock_values(mut c, j.lock, "jobs.<job_id>.concurrency")
+    env_values(mut c, j.env, "jobs.<job_id>.env")
+    defaults_values(mut c, j.defaults, "jobs.<job_id>.defaults.run")
+    cond_expr(mut c, j.cond, "jobs.<job_id>.if")
+    bool_expr(mut c, j.fail_fast, STRATEGY)
+    let _ = typed_expr(mut c, j.parallel, "integer value", "number", STRATEGY)
+    bool_expr(mut c, j.carry_on, "jobs.<job_id>.continue-on-error")
+    let _ = typed_expr(mut c, j.timeout, "float number value", "number", "jobs.<job_id>.timeout-minutes")
+    if j.container is .Some(x) { container_values(mut c, x, "jobs.<job_id>.container", "jobs.<job_id>.container") }
+    let _ = typed_expr(mut c, j.services_expr, "services", "object", "jobs.<job_id>.services")
+    for s in j.services { container_values(mut c, s, "jobs.<job_id>.services", "jobs.<job_id>.services.<service_id>") }
+    if j.call is .Some(x) { flow_call_values(mut c, x) }
+    cond_expr(mut c, j.image_cond, "jobs.<job_id>.snapshot.if")
+}
+
+priv fn flow_call_values(mut c: Check, x: Call) {
+    let _ = value_of(mut c, .Some(x.uses.clone()), "")
+    let known: Vec<FlowInput> = if c.world.flows.get_cloned(x.uses.v) is .Some(m) { m.inputs.clone() } else { [] }
+    for i in x.inputs {
+        let ts = value_of(mut c, .Some(i.value.clone()), "jobs.<job_id>.with.<with_id>")
+        let v = i.value.v.trim()
+        let ty: Ty = if ts.len() == 1 && is_expr(i.value.v) { ts[0].ty.clone() } else if ts.len() > 0 { .Str }
+            else if v == "null" { .Null } else if v == "true" || v == "false" { .Bool } else if is_number(v) { .Num } else { .Str }
+        for k in known {
+            if k.id != i.id || k.ty is .Any { continue }
+            if !takes(k.ty, ty) { say(mut c, i.value, "input ${q(k.name)} is typed as ${k.ty.text()} by reusable workflow ${q(x.uses.v)}. ${ty.text()} value cannot be assigned") }
+        }
+    }
+    for s in x.secrets { let _ = value_of(mut c, .Some(s.value.clone()), "jobs.<job_id>.secrets.<secrets_id>") }
+}
+
+priv fn job_end_values(mut c: Check, j: Job) {
+    c.kind = "expression"
+    values_of(mut c, j.environment, "jobs.<job_id>.environment")
+    let _ = value_of(mut c, j.url, "jobs.<job_id>.environment.url")
+    for o in j.outputs { let _ = value_of(mut c, .Some(o.value.clone()), "jobs.<job_id>.outputs.<output_id>") }
+    c.ctx.insert("matrix", empty_object())
+}
+
+priv fn step_values(mut c: Check, s: Step) {
+    let at = "jobs.<job_id>.steps"
+    let _ = value_of(mut c, s.name, "$at.name")
+    cond_expr(mut c, s.cond, "$at.if")
+    let _ = template(mut c, s.run, "$at.run", true)
+    let _ = value_of(mut c, s.shell, "")
+    let _ = value_of(mut c, s.dir, "$at.working-directory")
+    let _ = value_of(mut c, s.uses, "")
+    let spec = if s.uses is .Some(u) { u.v.clone() } else { "" }
+    for i in s.inputs { let _ = template(mut c, .Some(i.value.clone()), "$at.with", i.id == "script" && spec.starts_with("actions/github-script@")) }
+    let _ = value_of(mut c, s.entrypoint, "$at.with")
+    let _ = value_of(mut c, s.args, "$at.with")
+    env_values(mut c, s.env, "$at.env")
+    bool_expr(mut c, s.carry_on, "$at.continue-on-error")
+    let _ = typed_expr(mut c, s.timeout, "float number value", "number", "$at.timeout-minutes")
+    let id = s.id ?? { return }
+    let steps = c.ctx.get_cloned("steps") ?? empty_object()
+    if has_expr(id.v) { let _ = value_of(mut c, s.id, ""); steps = merge(steps, open_object()) }
+    c.ctx.insert("steps", steps.with(std.text.lower(id.v), record(["conclusion", "outcome"], .Str).with("outputs", outputs_type(c, spec))))
+}
+
+priv fn outputs_type(c: Check, spec: str) -> Ty {
+    if spec.starts_with("actions/github-script@") { return open_object() }
+    let known: Option<Meta> = if spec.starts_with("./") { c.world.actions.get_cloned(spec) } else if spec == "" { .None } else { known_action(spec) }
+    let m = known ?? { return map_of(.Str) }
+    if m.any_out { open_object() } else { record(m.outputs, .Str) }
+}

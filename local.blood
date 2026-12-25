@@ -1,0 +1,226 @@
+namespace actions
+
+pub struct MetaInput { pub id: str, pub name: str, pub required: bool, pub old: bool, pub why: str }
+
+/// What an action takes and gives. `any_in` and `any_out` are set when that is not known.
+pub struct Meta { pub name: str, pub inputs: Vec<MetaInput>, pub outputs: Vec<str>, pub any_in: bool, pub any_out: bool, pub problems: Vec<str> }
+
+pub struct FlowInput { pub id: str, pub name: str, pub required: bool, pub ty: Ty }
+
+/// What a reusable workflow takes and gives.
+pub struct FlowMeta { pub inputs: Vec<FlowInput>, pub secrets: Vec<FlowInput>, pub outputs: Vec<str> }
+
+pub struct PathRule { pub glob: str, pub ignore: Vec<str> }
+
+pub struct Config { pub labels: Vec<str> = [], pub vars: Option<Vec<str>> = .None, pub paths: Vec<PathRule> = [] }
+
+/// The files around the workflows. `errors` are messages about local actions and workflows that could not be read.
+pub struct World {
+    pub root: str = "",
+    pub config: Config = Config {},
+    pub actions: Map<str, Meta> = Map.new(),
+    pub flows: Map<str, FlowMeta> = Map.new(),
+    pub errors: Map<str, str> = Map.new(),
+    pub tried: Vec<str> = [],
+    /// Local actions whose problems have not been reported yet.
+    pub fresh: Vec<str> = [],
+}
+
+priv struct BadMeta { why: str }
+
+/// The value of `key` in the mapping `n`, case kept.
+priv fn child(t: Tree, n: u64, key: str) -> Option<u64> {
+    let x = t.nodes[n]
+    if x.kind != .Map { return .None }
+    for i in 0..x.kids.len() / 2 { if t.nodes[x.kids[i * 2]].value == key { return .Some(x.kids[i * 2 + 1]) } }
+    .None
+}
+
+priv fn scalar_of(t: Tree, n: u64, key: str) -> str {
+    if child(t, n, key) is .Some(k) { if t.nodes[k].tag != "null" { return t.nodes[k].value.clone() } }
+    ""
+}
+
+priv fn mapping_of(t: Tree, n: u64, key: str, place: str) -> Vec<(u64, u64)> fails { BadMeta } {
+    let out: Vec<(u64, u64)> = []
+    if child(t, n, key) is .Some(k) {
+        let x = t.nodes[k]
+        if x.tag == "null" { return out }
+        if x.kind != .Map { fail BadMeta { why: "yaml: $place must be mapping node but ${x.kind.text()} node was found at line:${x.line}, col:${x.col}" } }
+        for i in 0..x.kids.len() / 2 { out.push((x.kids[i * 2], x.kids[i * 2 + 1])) }
+    }
+    out
+}
+
+/// Reads an `action.yml`.
+priv fn action_meta(t: Tree, root: u64) -> Meta fails { BadMeta } {
+    let m = Meta { name: scalar_of(t, root, "name"), inputs: [], outputs: [], any_in: false, any_out: false, problems: [] }
+    for (k, v) in mapping_of(t, root, "inputs", "inputs")? {
+        let name = t.nodes[k].value.clone()
+        let id = std.text.lower(name)
+        for i in m.inputs { if i.id == id { fail BadMeta { why: "input ${q(name)} is duplicated" } } }
+        for i in 0..t.nodes[v].kids.len() {
+            let key = t.nodes[t.nodes[v].kids[i]].value.clone()
+            if t.nodes[v].kind == .Map && i % 2 == 0 && !one_of(key, ["description", "required", "default", "deprecationMessage"]) { fail BadMeta { why: "unexpected key ${q(key)} for definition of input ${q(name)}" } }
+        }
+        let default = match child(t, v, "default") { .Some(d) => t.nodes[d].tag != "null", .None => false }
+        m.inputs.push(MetaInput { id, name, required: scalar_of(t, v, "required") == "true" && !default, old: child(t, v, "deprecationMessage").is_some(), why: scalar_of(t, v, "deprecationMessage").trim() })
+    }
+    for (k, _) in mapping_of(t, root, "outputs", "outputs")? {
+        let id = std.text.lower(t.nodes[k].value)
+        if m.outputs.contains(id) { fail BadMeta { why: "output ${q(t.nodes[k].value)} is duplicated" } }
+        m.outputs.push(id)
+    }
+    m
+}
+
+priv fn file_problem(mut m: Meta, dir: str, key: str, file: str) needs { std.sys.Fs } {
+    if file == "" { return }
+    if !(std.sys.Fs.exists(std.path.join(dir, file)) ?? true) { m.problems.push("file ${q(file)} does not exist in ${q(dir)}. it is specified at ${q(key)} key in \"runs\" section in ${q(m.name)} action") }
+}
+
+/// Finds what is wrong in the metadata of the action in `dir`.
+priv fn inspect(mut m: Meta, t: Tree, root: u64, dir: str, file: str) needs { std.sys.Fs } {
+    let path = std.path.join(dir, file)
+    if m.name == "" { m.problems.push("name is required in action metadata ${q(path)}") }
+    if scalar_of(t, root, "description") == "" { m.problems.push("description is required in metadata of ${q(m.name)} action at ${q(path)}") }
+    if child(t, root, "branding") is .Some(b) {
+        let docs = "https://docs.github.com/en/actions/creating-actions/metadata-syntax-for-github-actions#branding"
+        let (icon, color) = (scalar_of(t, b, "icon"), scalar_of(t, b, "color"))
+        if icon != "" && !brand_icons().contains(" ${std.text.lower(icon)} ") { m.problems.push("incorrect icon name ${q(icon)} at branding.icon in metadata of ${q(m.name)} action at ${q(path)}. see the official document to know the exhaustive list of supported icons: ${docs}icon") }
+        if color != "" && !one_of(std.text.lower(color), ["white", "black", "yellow", "blue", "green", "orange", "red", "purple", "gray-dark"]) { m.problems.push("incorrect color ${q(color)} at branding.icon in metadata of ${q(m.name)} action at ${q(path)}. see the official document to know the exhaustive list of supported colors: ${docs}color") }
+    }
+    for i in m.inputs { if i.old && i.why == "" { m.problems.push("input ${q(i.name)} is deprecated but \"deprecationMessage\" is empty in metadata of ${q(m.name)} action at ${q(path)}") } }
+    let runs = child(t, root, "runs") ?? root
+    let using = if runs == root { "" } else { scalar_of(t, runs, "using") }
+    let end = "action. the action is defined at ${q(dir)}"
+    if using == "" { m.problems.push("\"runs.using\" is missing in local action ${q(m.name)} defined at ${q(dir)}"); return }
+    let (kind, barred): (str, Vec<str>) = if using == "docker" { ("Docker", ["main", "pre", "pre-if", "post", "post-if", "steps"]) }
+        else if using == "composite" { ("Composite", ["main", "pre", "pre-if", "post", "post-if", "image", "pre-entrypoint", "entrypoint", "post-entrypoint", "args", "env"]) }
+        else { ("JavaScript", ["steps", "image", "pre-entrypoint", "entrypoint", "post-entrypoint", "args", "env"]) }
+    if !one_of(using, ["docker", "composite", "node20", "node24"]) {
+        m.problems.push("invalid runner name ${q(using)} at runs.using in ${q(m.name)} action defined at ${q(dir)}. valid runners are \"composite\", \"docker\", \"node20\", and \"node24\". see https://docs.github.com/en/actions/creating-actions/metadata-syntax-for-github-actions#runs")
+        if !using.starts_with("node") { return }
+    }
+    let must = match kind { "Docker" => "image", "Composite" => "steps", _ => "main" }
+    if child(t, runs, must).is_none() { m.problems.push("${q(must)} is required in \"runs\" section because ${q(m.name)} is a $kind $end") }
+    if kind == "Docker" {
+        let image = scalar_of(t, runs, "image")
+        let remote = false
+        for r in ["docker://", "gcr.io/", "pkg.dev/", "ghcr.io/", "docker.io/"] { if image.starts_with(r) { remote = true } }
+        if image != "" && !remote {
+            file_problem(mut m, dir, "image", image)
+            if image != "Dockerfile" && !image.ends_with("/Dockerfile") { m.problems.push("the local file ${q(image)} referenced from \"image\" key must be named \"Dockerfile\" in ${q(m.name)} $end") }
+        }
+        for k in ["pre-entrypoint", "entrypoint", "post-entrypoint"] { file_problem(mut m, dir, k, scalar_of(t, runs, k)) }
+    } else if kind == "JavaScript" {
+        for k in ["main", "pre", "post"] { file_problem(mut m, dir, k, scalar_of(t, runs, k)) }
+        for k in ["pre", "post"] { if child(t, runs, k).is_none() && child(t, runs, "$k-if").is_some() { m.problems.push("${q(k)} is required when \"$k-if\" is specified in \"runs\" section in ${q(m.name)} $end") } }
+    }
+    for k in barred { if child(t, runs, k).is_some() { m.problems.push("${q(k)} is not allowed in \"runs\" section because ${q(m.name)} is a $kind $end") } }
+}
+
+priv fn load_action(mut w: World, spec: str) needs { std.sys.Fs } {
+    let dir = std.path.normalize(std.path.join(w.root, spec))
+    for file in ["action.yaml", "action.yml"] {
+        let src = std.sys.Fs.read_text(std.path.join(dir, file)) ?? { continue }
+        try {
+            let r = read(src)?
+            let root = r.tree.root ?? fail BadMeta { why: "the file is empty" }
+            let m = action_meta(r.tree, root)?
+            inspect(mut m, r.tree, root, dir, file)
+            w.actions.insert(spec.clone(), m)
+            w.fresh.push(spec.clone())
+        } catch {
+            BadMeta { why } => w.errors.insert(spec.clone(), "could not parse action metadata in ${q(dir)}: $why"),
+            BadYaml { why, .. } => w.errors.insert(spec.clone(), "could not parse action metadata in ${q(dir)}: $why"),
+        }
+        return
+    }
+}
+
+/// Reads what `on: workflow_call:` says in a workflow.
+priv fn flow_meta(t: Tree, root: u64) -> FlowMeta fails { BadMeta } {
+    let m = FlowMeta { inputs: [], secrets: [], outputs: [] }
+    let on = child(t, root, "on") ?? fail BadMeta { why: "\"on:\" is not found" }
+    let x = t.nodes[on]
+    let found = x.kind == .Scalar && std.text.lower(x.value) == "workflow_call"
+    if x.kind == .Seq { for k in x.kids { if std.text.lower(t.nodes[k].value) == "workflow_call" { found = true } } }
+    if x.kind == .Map {
+        for i in 0..x.kids.len() / 2 {
+            if std.text.lower(t.nodes[x.kids[i * 2]].value) != "workflow_call" { continue }
+            found = true
+            let call = x.kids[i * 2 + 1]
+            for (k, v) in mapping_of(t, call, "inputs", "on.workflow_call.inputs")? {
+                let ty: Ty = match scalar_of(t, v, "type") { "boolean" => .Bool, "number" => .Num, "string" => .Str, _ => .Any }
+                let default = match child(t, v, "default") { .Some(d) => t.nodes[d].tag != "null", .None => false }
+                m.inputs.push(FlowInput { id: std.text.lower(t.nodes[k].value), name: t.nodes[k].value.clone(), required: scalar_of(t, v, "required") == "true" && !default, ty })
+            }
+            for (k, v) in mapping_of(t, call, "secrets", "on.workflow_call.secrets")? { m.secrets.push(FlowInput { id: std.text.lower(t.nodes[k].value), name: t.nodes[k].value.clone(), required: scalar_of(t, v, "required") == "true", ty: .Str }) }
+            for (k, _) in mapping_of(t, call, "outputs", "on.workflow_call.outputs")? { m.outputs.push(std.text.lower(t.nodes[k].value)) }
+        }
+    }
+    if !found { fail BadMeta { why: "\"workflow_call\" event trigger is not found in \"on:\" at line:${x.line}, column:${x.col}" } }
+    m
+}
+
+priv fn load_flow(mut w: World, spec: str) needs { std.sys.Fs } {
+    let path = std.path.normalize(std.path.join(w.root, spec))
+    let src = std.sys.Fs.read_text(path) ?? { w.errors.insert(spec.clone(), "could not read reusable workflow file for ${q(spec)}: open $path: no such file or directory"); return }
+    try {
+        let r = read(src)?
+        let root = r.tree.root ?? fail BadMeta { why: "\"on:\" is not found" }
+        w.flows.insert(spec.clone(), flow_meta(r.tree, root)?)
+    } catch {
+        BadMeta { why } => w.errors.insert(spec.clone(), "error while parsing reusable workflow ${q(spec)}: $why"),
+        BadYaml { why, .. } => w.errors.insert(spec.clone(), "error while parsing reusable workflow ${q(spec)}: $why"),
+    }
+}
+
+pub fn is_local_flow(u: str) -> bool { u.starts_with("./") && u.len() > 2 && !u[3..].contains("@") }
+
+/// Reads the local actions and workflows that `flow` uses and that were not read before.
+pub fn World.load(mut w: World, flow: Workflow) needs { std.sys.Fs } {
+    if w.root == "" { return }
+    for j in flow.jobs ?? [] {
+        if j.call is .Some(c) { if is_local_flow(c.uses.v) && !has_expr(c.uses.v) && !w.tried.contains(c.uses.v) { w.tried.push(c.uses.v.clone()); load_flow(mut w, c.uses.v) } }
+        for s in j.steps ?? [] {
+            if s.uses is .Some(u) { if u.v.starts_with("./") && !has_expr(u.v) && !w.tried.contains(u.v) { w.tried.push(u.v.clone()); load_action(mut w, u.v) } }
+        }
+    }
+}
+
+/// Forgets the messages that have been reported.
+pub fn World.settle(mut w: World) {
+    w.errors = Map.new()
+    w.fresh = []
+}
+
+pub struct BadConfig { pub why: str }
+
+priv fn names_at(t: Tree, n: u64, what: str) -> Vec<str> fails { BadConfig } {
+    let x = t.nodes[n]
+    let out: Vec<str> = []
+    if x.tag == "null" { return out }
+    if x.kind != .Seq { fail BadConfig { why: "$what must be a list at line ${x.line}" } }
+    for k in x.kids { out.push(t.nodes[k].value.clone()) }
+    out
+}
+
+/// Reads an `actionlint.yaml`.
+pub fn parse_config(src: str) -> Config fails { BadConfig } {
+    let c = Config {}
+    let r = try { read(src)? } catch { BadYaml { why, line, .. } => fail BadConfig { why: "line $line: $why" } }
+    let t = r.tree
+    let root = t.root ?? { return c }
+    if child(t, root, "self-hosted-runner") is .Some(s) { if child(t, s, "labels") is .Some(l) { c.labels = names_at(t, l, "\"labels\"")? } }
+    if child(t, root, "config-variables") is .Some(v) { if t.nodes[v].tag != "null" { c.vars = .Some(names_at(t, v, "\"config-variables\"")?) } }
+    if child(t, root, "paths") is .Some(p) {
+        let x = t.nodes[p]
+        for i in 0..x.kids.len() / 2 {
+            let ignore: Vec<str> = if child(t, x.kids[i * 2 + 1], "ignore") is .Some(l) { names_at(t, l, "\"ignore\"")? } else { [] }
+            c.paths.push(PathRule { glob: t.nodes[x.kids[i * 2]].value.clone(), ignore })
+        }
+    }
+    c
+}

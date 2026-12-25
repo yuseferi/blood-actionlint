@@ -1,0 +1,135 @@
+/// `blood-actionlint`: checks GitHub Actions workflow files.
+namespace actions
+
+/// Check GitHub Actions workflow files. Exits 1 when there are problems.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(value_name: "REGEX", help: "Leave out problems whose message matches; repeat for more")
+    ignore: Vec<str>,
+    @cli.Command(value_name: "FILE", help: "Configuration file [default: .github/actionlint.yaml]", default: "")
+    config_file: str,
+    @cli.Command(help: "One line for each problem, without the source line")
+    oneline: bool,
+    @cli.Command(help: "Print the results as JSON")
+    json: bool,
+    @cli.Command(positional: true, help: "Workflow files; - is standard input [default: all in .github/workflows]")
+    files: Vec<str>,
+}
+
+pub struct Refused { pub why: str }
+
+/// A problem in a file.
+@derive(std.Json)
+pub struct Report { pub message: str, pub filepath: str, pub line: u64, pub column: u64, pub kind: str }
+
+priv fn stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut all)? > 0 {}
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// The nearest folder around `path` with both `.git` and `.github/workflows`, or nothing.
+pub fn find_root(path: str) -> str needs { std.sys.Fs } {
+    let d = std.sys.Fs.resolve(path) ?? { return "" }
+    loop {
+        if (std.sys.Fs.exists("$d/.github/workflows") ?? false) && (std.sys.Fs.exists("$d/.git") ?? false) { return d }
+        let up = std.path.parent(d) ?? { return "" }
+        if up == d || up == "" { return "" }
+        d = up
+    }
+}
+
+priv fn matcher(pattern: str) -> regex.Matcher fails { Refused } {
+    try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail Refused { why: "${q(pattern)} is not a regular expression" } }
+}
+
+pub fn open_world(root: str, config_file: str) -> World needs { std.sys.Fs } fails { Refused } {
+    let w = World { root: root.clone() }
+    let paths: Vec<str> = if config_file != "" { [config_file.clone()] } else if root == "" { [] } else { ["$root/.github/actionlint.yaml", "$root/.github/actionlint.yml"] }
+    for p in paths {
+        let src = std.sys.Fs.read_text(p) ?? { if config_file != "" { fail Refused { why: "could not read $p" } }; continue }
+        w.config = try { parse_config(src)? } catch { BadConfig { why } => fail Refused { why: "$p: $why" } }
+        break
+    }
+    w
+}
+
+/// Checks one file. `path` is as it is shown.
+pub fn check_source(src: str, path: str, mut w: World, ignore: Vec<str>) -> Vec<Finding> needs { std.sys.Fs } fails { Refused } {
+    let p = try { parse_workflow(src)? } catch { BadYaml { why, line, col } => return [Finding { line, col, kind: "syntax-check", message: "could not parse as YAML: $why" }] }
+    w.load(p.flow)
+    let found = check_workflow(p, w)
+    w.settle()
+    let drop: Vec<regex.Matcher> = []
+    for i in ignore { drop.push(matcher(i)?) }
+    if w.config.paths.len() > 0 {
+        let full = std.sys.Fs.resolve(path) ?? path.clone()
+        let own = if w.root != "" && full.starts_with("${w.root}/") { full[w.root.len() + 1..].clone() } else { path.clone() }
+        for r in w.config.paths { if matches(r.glob, own) { for i in r.ignore { drop.push(matcher(i)?) } } }
+    }
+    let out: Vec<Finding> = []
+    for f in found {
+        let keep = true
+        for m in drop { if regex.is_match(m, f.message) { keep = false } }
+        if keep { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The line of the source with a mark under the problem.
+pub fn snippet(lines: Vec<str>, line: u64, col: u64) -> str {
+    if line == 0 || line > lines.len() || col == 0 { return "" }
+    let cs = chars(lines[line - 1])
+    if col > cs.len() + 1 { return "" }
+    let mark = ""
+    for i in 0..col - 1 { mark.push(if cs[i] == "\t" { "\t" } else { " " }) }
+    mark.push("^")
+    let k = col
+    while k < cs.len() && cs[k] != " " && cs[k] != "\t" { mark.push("~"); k += 1 }
+    let pad = "$line".len()
+    let gap = ""
+    for _ in 0..pad { gap.push(" ") }
+    "$gap |\n$line | ${lines[line - 1]}\n$gap | $mark\n"
+}
+
+/// `path` without `./` before it.
+priv fn shown(path: str) -> str { if path.starts_with("./") { path[2..].clone() } else { path.clone() } }
+
+priv fn default_files() -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let root = find_root(".")
+    if root == "" { fail Refused { why: "no .github/workflows folder of a Git repository was found here or above" } }
+    let here = std.sys.Fs.resolve(".") ?? "."
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$root/.github/workflows") ?? [] { if e.name.ends_with(".yml") || e.name.ends_with(".yaml") { out.push(if here == root { ".github/workflows/${e.name}" } else { "$root/.github/workflows/${e.name}" }) } }
+    if out.len() == 0 { fail Refused { why: "no YAML file was found in $root/.github/workflows" } }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let a = cli.parse_versioned<Args>("blood-actionlint", "0.1.0", std.os.args())?
+        let files: Vec<str> = if a.files.len() == 0 { default_files()? } else { a.files.clone() }
+        let worlds: Map<str, World> = Map.new()
+        let (all, out): (Vec<Report>, str) = ([], "")
+        for f in files {
+            let src = if f == "-" { stdin()? } else { std.sys.Fs.read_text(f)? }
+            let root = if f == "-" { "" } else { find_root(f) }
+            let w = worlds.get_cloned(root) ?? open_world(root, a.config_file)?
+            let path = if f == "-" { "<stdin>" } else { shown(f) }
+            let lines = src.split("\n")
+            for x in check_source(src, path, mut w, a.ignore)? {
+                all.push(Report { message: x.message.clone(), filepath: path.clone(), line: x.line, column: x.col, kind: x.kind.clone() })
+                out.push("$path:${x.line}:${x.col}: ${x.message} [${x.kind}]\n")
+                if !a.oneline { out.push(snippet(lines, x.line, x.col)) }
+            }
+            worlds.insert(root, w)
+        }
+        std.sys.Stdio.write_out(if a.json { "${std.json.encode(all)}\n" } else { out })?
+        if all.len() > 0 { 1 } else { 0 }
+    } catch {
+        Refused { why } => { std.sys.Stdio.eprintln("blood-actionlint: $why"); 2 },
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("blood-actionlint: $path: $kind"); 2 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("blood-actionlint: a file is not UTF-8 text"); 2 },
+        u => cli.report(u),
+    }
+}
