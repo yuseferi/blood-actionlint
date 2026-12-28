@@ -1,5 +1,7 @@
 # blood-actionlint
 
+[![BloodPkg](https://bloodpkg.org/badge/yuseferi/blood-actionlint.svg)](https://bloodpkg.org/pkg/yuseferi/blood-actionlint/)
+
 Checks GitHub Actions workflow files. A port of [actionlint](https://github.com/rhysd/actionlint) by [@rhysd](https://github.com/rhysd) to [Blood](https://github.com/anomalyco/blood).
 
 ```console
